@@ -1,0 +1,19 @@
+id = "mlir"
+name = "MLIR"
+version = "0.0.2"
+schema_version = 1
+authors = ["LLVM"]
+description = "MLIR language support for Zed"
+repository = "https://github.com/llvm/llvm-project"
+
+[grammars.mlir]
+repository = "https://github.com/llvm/llvm-project"
+rev = "79349e509ab569636647829945e20a6f244d6c36"
+path = "mlir/utils/tree-sitter-mlir"
+
+[language_servers.mlir-lsp-server]
+name = "MLIR LSP"
+languages = ["MLIR"]
+
+[language_servers.mlir-lsp-server.language_ids]
+"MLIR" = "mlir"

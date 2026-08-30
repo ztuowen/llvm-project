@@ -906,6 +906,15 @@ static bool staticExtent(const DenseAxisBounds &bounds, int64_t &extent,
 
 static bool isDenseOneDimensionalImage(ArrayRef<int64_t> coefficients,
                                        ArrayRef<DenseAxisBounds> bounds) {
+  if (coefficients.size() != bounds.size())
+    return false;
+  unsigned nonzeroAxes = llvm::count_if(
+      coefficients, [](int64_t coefficient) { return coefficient != 0; });
+  // A unit-stride image of one nonempty logical axis is dense for every
+  // runtime extent, so no symbolic extent comparison is needed.
+  if (nonzeroAxes == 1 && llvm::is_contained(coefficients, 1))
+    return true;
+
   SmallVector<std::pair<int64_t, int64_t>, 4> axes;
   for (auto [coefficient, bound] : llvm::zip(coefficients, bounds)) {
     if (coefficient == 0)
@@ -1803,8 +1812,8 @@ static std::optional<TransformationSchedule> tryDirectAffine(
             {output, input, matrix[input][output]});
     }
     schedule.localInputCarrier.shape.axes.push_back(zeroBasedBounds(extent));
-    schedule.localInputCarrier.mayContainUnobservedElements |=
-        !isDenseOneDimensionalImage(matrix[input], localBounds);
+    schedule.localInputCarrier.axesMayContainUnobservedElements.push_back(
+        !isDenseOneDimensionalImage(matrix[input], localBounds));
   }
   if (!domainAlreadyProvenDense &&
       !normalized.getDomainSet().isEqual(*declaredDomain)) {
@@ -1925,6 +1934,8 @@ static std::optional<TransformationSchedule> tryPurePermutation(
       schedule.localInputCarrier.shape.axes.push_back(
           zeroBasedBounds(expression));
     }
+    schedule.localInputCarrier.axesMayContainUnobservedElements.resize(
+        numInputs);
     if (!isIdentityPermutation(permutation))
       schedule.transpose = TransposeStep{permutation};
     if (llvm::any_of(inputLowers, [](int64_t lower) { return lower != 0; }))
@@ -2077,6 +2088,8 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
     expr.constant = extent;
     schedule.localInputCarrier.shape.axes.push_back(zeroBasedBounds(expr));
   }
+  schedule.localInputCarrier.axesMayContainUnobservedElements.resize(
+      numOutputs);
   schedule.basisTransition.emplace(inputExtents, outputExtents, basis);
   schedule.proofStages.emplace_back(SchedulePrimitiveKind::NormalizeOutput,
                                     normalizeStage);
@@ -2317,8 +2330,8 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   }
   schedule.localInputCarrier.shape.axes.push_back(
       zeroBasedBounds(carrierExtent));
-  schedule.localInputCarrier.mayContainUnobservedElements =
-      !isDenseOneDimensionalImage(outputCoefficients, localBounds);
+  schedule.localInputCarrier.axesMayContainUnobservedElements.push_back(
+      !isDenseOneDimensionalImage(outputCoefficients, localBounds));
 
   if (!normalized.getDomainSet().isEqual(declaredDomain)) {
     state.sawImplicitPadding = true;
@@ -2455,8 +2468,8 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
                      [&](const BlockedBasisCandidate &inputBasis) {
                        if (outputIdentity && inputBasis.identity)
                          return false;
-              return inputBasisAllowed(inputBasis);
-            });
+                       return inputBasisAllowed(inputBasis);
+                     });
     if (!hasAdmissiblePair) {
       state.sawTileDependentBasis |= hasTileDependentPair;
       continue;
@@ -2625,6 +2638,9 @@ static ScheduleSynthesisResult makeFailure(ScheduleSynthesisStatus status,
 static void finalizeSchedule(TransformationSchedule &schedule) {
   if (schedule.decomposedOutputShape.axes.empty())
     schedule.decomposedOutputShape = schedule.localOutputShape;
+  assert(schedule.localInputCarrier.axesMayContainUnobservedElements.size() ==
+             schedule.localInputCarrier.shape.axes.size() &&
+         "carrier hole metadata must be axis-aligned");
   populateScheduleCost(schedule);
 }
 
@@ -2831,7 +2847,9 @@ ScheduleSynthesisResult presburger::synthesizeIndexRelationSchedule(
 
 bool presburger::verifyIndexRelationSchedule(
     const TransformationSchedule &schedule) {
-  if (schedule.proofStages.empty())
+  if (schedule.proofStages.empty() ||
+      schedule.localInputCarrier.axesMayContainUnobservedElements.size() !=
+          schedule.localInputCarrier.shape.axes.size())
     return false;
   PresburgerRelation composed = schedule.proofStages.front().relation;
   for (const SchedulePrimitive &stage :

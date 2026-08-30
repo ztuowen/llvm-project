@@ -10,6 +10,7 @@
 #define MLIR_ANALYSIS_PRESBURGER_INDEXRELATIONSCHEDULE_H
 
 #include "mlir/Analysis/Presburger/PresburgerRelation.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include <optional>
@@ -113,7 +114,9 @@ struct TemporalSliceStep {
 
 struct DenseCarrier {
   DenseShape shape;
-  bool mayContainUnobservedElements = false;
+  /// One bit per carrier axis. A set bit means the dense axis interval may
+  /// contain positions not reached by the exact logical access relation.
+  llvm::SmallBitVector axesMayContainUnobservedElements;
 };
 
 /// Syntactic lineage is intentionally separate from contraction recognition.

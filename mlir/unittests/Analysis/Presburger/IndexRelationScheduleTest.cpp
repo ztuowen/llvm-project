@@ -54,7 +54,8 @@ TEST(IndexRelationScheduleTest, SynthesizesWindowCropAndTemporalSlice) {
   ASSERT_EQ(schedule.localInputCarrier.shape.axes.size(), 1u);
   EXPECT_EQ(schedule.localInputCarrier.shape.axes[0].upperExclusive.constant,
             9);
-  EXPECT_FALSE(schedule.localInputCarrier.mayContainUnobservedElements);
+  EXPECT_FALSE(
+      schedule.localInputCarrier.axesMayContainUnobservedElements.any());
   EXPECT_EQ(schedule.proofStages.size(), 4u);
 }
 
@@ -429,6 +430,12 @@ TEST(IndexRelationScheduleTest, PreservesDynamicAtomicShape) {
       result.schedule->localOutputShape.axes[0].upperExclusive;
   EXPECT_EQ(extent.constant, 0);
   EXPECT_EQ(extent.coefficients, SmallVector<int64_t>({1}));
+  ASSERT_EQ(result.schedule->localInputCarrier.axesMayContainUnobservedElements
+                .size(),
+            1u);
+  EXPECT_FALSE(
+      result.schedule->localInputCarrier.axesMayContainUnobservedElements.test(
+          0));
 }
 
 TEST(IndexRelationScheduleTest, FactorsStaticBlockAfterDynamicAxis) {
@@ -555,10 +562,36 @@ TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {
 
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
   ASSERT_TRUE(result) << result.diagnostic;
-  EXPECT_TRUE(result.schedule->localInputCarrier.mayContainUnobservedElements);
+  EXPECT_TRUE(result.schedule->localInputCarrier
+                  .axesMayContainUnobservedElements.any());
   EXPECT_EQ(
       result.schedule->localInputCarrier.shape.axes[0].upperExclusive.constant,
       7);
+}
+
+TEST(IndexRelationScheduleTest, IdentifiesHoledCarrierAxesIndividually) {
+  // x densely covers [0, 4), while y reaches only {0, 2} inside [0, 3).
+  PresburgerRelation access =
+      relation("(x, y, p, k, j) : (x >= 0, 3 - x >= 0, y >= 0, 2 - y >= 0, "
+               "p >= 0, 1 - p >= 0, k >= 0, 1 - k >= 0, "
+               "j >= 0, 1 - j >= 0, x - 2 * p - k == 0, y - 2 * j == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  const DenseCarrier &carrier = result.schedule->localInputCarrier;
+  ASSERT_EQ(carrier.axesMayContainUnobservedElements.size(), 2u);
+  EXPECT_FALSE(carrier.axesMayContainUnobservedElements.test(0));
+  EXPECT_TRUE(carrier.axesMayContainUnobservedElements.test(1));
+
+  auto denseReduction = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  ASSERT_TRUE(denseReduction);
+  EXPECT_EQ(denseReduction->reductionOnlyCarrierAxes,
+            SmallVector<unsigned>({0}));
+  auto holedReduction = analyzeReductionAxisImpact(*result.schedule, {2});
+  ASSERT_TRUE(holedReduction);
+  EXPECT_EQ(holedReduction->reductionOnlyCarrierAxes,
+            SmallVector<unsigned>({1}));
 }
 
 TEST(IndexRelationScheduleTest, RejectsNonDenseLogicalDomain) {

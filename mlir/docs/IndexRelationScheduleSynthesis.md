@@ -244,8 +244,11 @@ For carrier axis `i`, the zero-based storage extent is:
 
 This dense box covers the footprint. The composed relation still selects only
 observed elements. If coefficient strides leave unreachable interior
-positions, `mayContainUnobservedElements` is set; later lowering must not expose
-them as logical or reduction elements.
+positions, the corresponding bit in
+`axesMayContainUnobservedElements` is set. The bit vector is aligned with
+carrier axes, allowing reduction analysis to remain precise for other dense
+axes. A set bit is conservative for symbolic extents. Later lowering must not
+expose potentially unreachable positions as logical or reduction elements.
 
 `DomainDecomposition` records each logical output axis's constant contribution
 to each carrier axis. It contains structural lineage only—no batch, channel,

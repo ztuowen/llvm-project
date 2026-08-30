@@ -1020,77 +1020,6 @@ static PresburgerRelation buildCropStage(ArrayRef<int64_t> offsets,
   return PresburgerRelation(stage);
 }
 
-/// Build the exact row-major relation `result -> source`. Result coordinates
-/// are zero based; source coordinates may have constant lower bounds.
-static std::optional<PresburgerRelation>
-buildRowMajorBasis(ArrayRef<int64_t> resultExtents,
-                   ArrayRef<int64_t> sourceExtents,
-                   ArrayRef<int64_t> sourceLowers, unsigned numSymbols) {
-  if (sourceExtents.size() != sourceLowers.size() || resultExtents.empty() ||
-      sourceExtents.empty())
-    return std::nullopt;
-
-  int64_t resultVolume = 1, sourceVolume = 1;
-  for (int64_t extent : resultExtents)
-    if (extent <= 0 || !checkedMul(resultVolume, extent, resultVolume))
-      return std::nullopt;
-  for (int64_t extent : sourceExtents)
-    if (extent <= 0 || !checkedMul(sourceVolume, extent, sourceVolume))
-      return std::nullopt;
-  if (resultVolume != sourceVolume)
-    return std::nullopt;
-
-  SmallVector<int64_t, 4> resultStrides(resultExtents.size(), 1);
-  SmallVector<int64_t, 4> sourceStrides(sourceExtents.size(), 1);
-  for (unsigned i = resultExtents.size(); i-- > 1;)
-    if (!checkedMul(resultStrides[i], resultExtents[i], resultStrides[i - 1]))
-      return std::nullopt;
-  for (unsigned i = sourceExtents.size(); i-- > 1;)
-    if (!checkedMul(sourceStrides[i], sourceExtents[i], sourceStrides[i - 1]))
-      return std::nullopt;
-
-  PresburgerSpace space = PresburgerSpace::getRelationSpace(
-      resultExtents.size(), sourceExtents.size(), numSymbols);
-  IntegerRelation basis(space);
-  unsigned sourceBegin = resultExtents.size();
-  for (unsigned result = 0; result < resultExtents.size(); ++result) {
-    SmallVector<int64_t, 16> lower(space.getNumVars() + 1, 0);
-    lower[result] = 1;
-    basis.addInequality(lower);
-    SmallVector<int64_t, 16> upper(space.getNumVars() + 1, 0);
-    upper[result] = -1;
-    upper.back() = resultExtents[result] - 1;
-    basis.addInequality(upper);
-  }
-  for (unsigned source = 0; source < sourceExtents.size(); ++source) {
-    SmallVector<int64_t, 16> lower(space.getNumVars() + 1, 0);
-    lower[sourceBegin + source] = 1;
-    lower.back() = -sourceLowers[source];
-    basis.addInequality(lower);
-    SmallVector<int64_t, 16> upper(space.getNumVars() + 1, 0);
-    upper[sourceBegin + source] = -1;
-    if (!checkedAdd(sourceLowers[source], sourceExtents[source],
-                    upper.back()) ||
-        !checkedAdd(upper.back(), -1, upper.back()))
-      return std::nullopt;
-    basis.addInequality(upper);
-  }
-
-  SmallVector<int64_t, 16> address(space.getNumVars() + 1, 0);
-  for (unsigned result = 0; result < resultExtents.size(); ++result)
-    address[result] = -resultStrides[result];
-  for (unsigned source = 0; source < sourceExtents.size(); ++source) {
-    address[sourceBegin + source] = sourceStrides[source];
-    int64_t lowerAddress;
-    if (!checkedMul(sourceLowers[source], sourceStrides[source],
-                    lowerAddress) ||
-        !checkedSub(address.back(), lowerAddress, address.back()))
-      return std::nullopt;
-  }
-  basis.addEquality(address);
-  return PresburgerRelation(basis);
-}
-
 /// Add an identity prefix to both sides of a relation. This is used to carry
 /// tile variables through a tile-independent basis transition.
 static PresburgerRelation
@@ -1132,10 +1061,6 @@ liftWithIdentityPrefix(const PresburgerRelation &relation, unsigned prefix) {
     lifted.addEquality(equality);
   }
   return PresburgerRelation(lifted);
-}
-
-static bool sameShape(ArrayRef<int64_t> lhs, ArrayRef<int64_t> rhs) {
-  return lhs == rhs;
 }
 
 static void enumerateFactorizationsRec(
@@ -1197,6 +1122,279 @@ enumerateFactorizations(ArrayRef<int64_t> original, int64_t volume,
   for (ArrayRef<int64_t> shape : factorizations)
     addUnique(shape);
   return enumeration;
+}
+
+struct BlockedBasisCandidate {
+  DenseShape shape;
+  /// Positive entries are static extents; zero denotes an atomic dynamic axis.
+  SmallVector<int64_t, 4> extentKinds;
+  bool identity = false;
+};
+
+struct BlockedBasisEnumeration {
+  SmallVector<BlockedBasisCandidate, 16> shapes;
+  bool complete = true;
+};
+
+struct BlockedBasisPart {
+  SmallVector<DenseShape, 8> alternatives;
+  SmallVector<SmallVector<int64_t, 4>, 8> alternativeKinds;
+};
+
+static std::optional<ScheduleAffineExpr>
+getZeroBasedExtent(const DenseAxisBounds &bounds) {
+  return subtract(bounds.upperExclusive, bounds.lowerInclusive);
+}
+
+static DenseAxisBounds staticZeroBasedBounds(int64_t extent,
+                                             unsigned numContext) {
+  ScheduleAffineExpr expression;
+  expression.coefficients.resize(numContext, 0);
+  expression.constant = extent;
+  return zeroBasedBounds(expression);
+}
+
+static void enumerateBlockedBasisProduct(
+    ArrayRef<BlockedBasisPart> parts, unsigned partIndex,
+    const ScheduleSynthesisOptions &options, BlockedBasisCandidate &prefix,
+    BlockedBasisEnumeration &result) {
+  if (result.shapes.size() >= std::max(2u, options.maxSpatialCandidates)) {
+    result.complete = false;
+    return;
+  }
+  if (partIndex == parts.size()) {
+    if (prefix.shape.axes.size() <= options.maxRank)
+      result.shapes.push_back(prefix);
+    return;
+  }
+  const BlockedBasisPart &part = parts[partIndex];
+  for (auto [shape, kinds] :
+       llvm::zip(part.alternatives, part.alternativeKinds)) {
+    unsigned oldRank = prefix.shape.axes.size();
+    prefix.shape.axes.append(shape.axes);
+    prefix.extentKinds.append(kinds);
+    enumerateBlockedBasisProduct(parts, partIndex + 1, options, prefix, result);
+    prefix.extentKinds.resize(oldRank);
+    prefix.shape.axes.resize(oldRank);
+    if (!result.complete)
+      return;
+  }
+}
+
+/// Enumerate factorings of contiguous static blocks. Dynamic axes are copied
+/// unchanged and split the shape into independent blocks. In particular this
+/// may transform `[N, 6]` into `[N, 2, 3]`, but never discovers `[N, 6]` from
+/// an extent written as `6*N`.
+static std::optional<BlockedBasisEnumeration>
+enumerateBlockedBases(ArrayRef<DenseAxisBounds> bounds,
+                      const ScheduleSynthesisOptions &options) {
+  unsigned numContext =
+      bounds.empty() ? 0 : bounds.front().lowerInclusive.coefficients.size();
+  SmallVector<BlockedBasisPart, 4> parts;
+  bool factorizationComplete = true;
+  for (unsigned axis = 0; axis < bounds.size();) {
+    std::optional<ScheduleAffineExpr> extent = getZeroBasedExtent(bounds[axis]);
+    if (!extent)
+      return std::nullopt;
+    if (!extent->isConstant()) {
+      BlockedBasisPart part;
+      DenseShape shape;
+      shape.axes.push_back(zeroBasedBounds(*extent));
+      part.alternatives.push_back(std::move(shape));
+      part.alternativeKinds.push_back({0});
+      parts.push_back(std::move(part));
+      ++axis;
+      continue;
+    }
+
+    SmallVector<int64_t, 4> original;
+    int64_t volume = 1;
+    do {
+      if (extent->constant <= 0 ||
+          !checkedMul(volume, extent->constant, volume))
+        return std::nullopt;
+      original.push_back(extent->constant);
+      ++axis;
+      if (axis == bounds.size())
+        break;
+      extent = getZeroBasedExtent(bounds[axis]);
+      if (!extent)
+        return std::nullopt;
+    } while (extent->isConstant());
+
+    FactorizationEnumeration factors =
+        enumerateFactorizations(original, volume, options);
+    factorizationComplete &= factors.complete;
+    BlockedBasisPart part;
+    for (ArrayRef<int64_t> factorization : factors.shapes) {
+      DenseShape shape;
+      for (int64_t factor : factorization)
+        shape.axes.push_back(staticZeroBasedBounds(factor, numContext));
+      part.alternatives.push_back(std::move(shape));
+      part.alternativeKinds.emplace_back(factorization.begin(),
+                                         factorization.end());
+    }
+    parts.push_back(std::move(part));
+  }
+
+  BlockedBasisEnumeration result;
+  BlockedBasisCandidate prefix;
+  enumerateBlockedBasisProduct(parts, 0, options, prefix, result);
+  if (result.shapes.empty())
+    return std::nullopt;
+  result.complete &= factorizationComplete;
+  result.shapes.front().identity = true;
+  return result;
+}
+
+static bool addContextExpressionToRow(SmallVectorImpl<int64_t> &row,
+                                      const ScheduleAffineExpr &expression,
+                                      int64_t scale, unsigned symbolBegin,
+                                      unsigned numTiles, unsigned numSymbols) {
+  if (expression.coefficients.size() != numTiles + numSymbols ||
+      llvm::any_of(
+          ArrayRef<int64_t>(expression.coefficients).take_front(numTiles),
+          [](int64_t coefficient) { return coefficient != 0; }))
+    return false;
+  for (unsigned symbol = 0; symbol < numSymbols; ++symbol) {
+    int64_t term;
+    if (!checkedMul(expression.coefficients[numTiles + symbol], scale, term) ||
+        !checkedAdd(row[symbolBegin + symbol], term, row[symbolBegin + symbol]))
+      return false;
+  }
+  int64_t term;
+  return checkedMul(expression.constant, scale, term) &&
+         checkedAdd(row.back(), term, row.back());
+}
+
+static std::optional<SmallVector<int64_t, 4>>
+getStaticBlockStrides(ArrayRef<int64_t> extents) {
+  if (extents.empty() ||
+      llvm::any_of(extents, [](int64_t extent) { return extent <= 0; }))
+    return std::nullopt;
+  SmallVector<int64_t, 4> strides(extents.size(), 1);
+  for (unsigned axis = extents.size(); axis-- > 1;)
+    if (!checkedMul(strides[axis], extents[axis], strides[axis - 1]))
+      return std::nullopt;
+  return strides;
+}
+
+static bool addAxisBounds(IntegerRelation &relation, unsigned variable,
+                          const DenseAxisBounds &bounds, unsigned symbolBegin,
+                          unsigned numTiles, unsigned numSymbols) {
+  SmallVector<int64_t, 16> lower(relation.getNumVars() + 1, 0);
+  lower[variable] = 1;
+  if (!addContextExpressionToRow(lower, bounds.lowerInclusive, -1, symbolBegin,
+                                 numTiles, numSymbols))
+    return false;
+  relation.addInequality(lower);
+  SmallVector<int64_t, 16> upper(relation.getNumVars() + 1, 0);
+  upper[variable] = -1;
+  if (!addContextExpressionToRow(upper, bounds.upperExclusive, 1, symbolBegin,
+                                 numTiles, numSymbols) ||
+      !checkedAdd(upper.back(), -1, upper.back()))
+    return false;
+  relation.addInequality(upper);
+  return true;
+}
+
+/// Build independent row-major equalities for static blocks and identity
+/// equalities for the already-decomposed dynamic axes between them.
+static std::optional<PresburgerRelation>
+buildBlockedRowMajorBasis(const BlockedBasisCandidate &result,
+                          const BlockedBasisCandidate &source,
+                          ArrayRef<DenseAxisBounds> sourceCoordinateBounds,
+                          unsigned numTiles, unsigned numSymbols) {
+  if (sourceCoordinateBounds.size() != source.shape.axes.size())
+    return std::nullopt;
+  PresburgerSpace space = PresburgerSpace::getRelationSpace(
+      result.shape.axes.size(), source.shape.axes.size(), numSymbols);
+  IntegerRelation basis(space);
+  unsigned sourceBegin = result.shape.axes.size();
+  unsigned symbolBegin = sourceBegin + source.shape.axes.size();
+  unsigned resultAxis = 0, sourceAxis = 0;
+
+  while (resultAxis < result.extentKinds.size() ||
+         sourceAxis < source.extentKinds.size()) {
+    if (resultAxis == result.extentKinds.size() ||
+        sourceAxis == source.extentKinds.size())
+      return std::nullopt;
+    bool resultDynamic = result.extentKinds[resultAxis] == 0;
+    bool sourceDynamic = source.extentKinds[sourceAxis] == 0;
+    if (resultDynamic || sourceDynamic) {
+      if (!resultDynamic || !sourceDynamic)
+        return std::nullopt;
+      SmallVector<int64_t, 16> equality(space.getNumVars() + 1, 0);
+      equality[resultAxis] = -1;
+      equality[sourceBegin + sourceAxis] = 1;
+      if (!addContextExpressionToRow(
+              equality, result.shape.axes[resultAxis].lowerInclusive, 1,
+              symbolBegin, numTiles, numSymbols) ||
+          !addContextExpressionToRow(
+              equality, sourceCoordinateBounds[sourceAxis].lowerInclusive, -1,
+              symbolBegin, numTiles, numSymbols))
+        return std::nullopt;
+      basis.addEquality(equality);
+      ++resultAxis;
+      ++sourceAxis;
+      continue;
+    }
+
+    unsigned resultEnd = resultAxis;
+    while (resultEnd < result.extentKinds.size() &&
+           result.extentKinds[resultEnd] != 0)
+      ++resultEnd;
+    unsigned sourceEnd = sourceAxis;
+    while (sourceEnd < source.extentKinds.size() &&
+           source.extentKinds[sourceEnd] != 0)
+      ++sourceEnd;
+    ArrayRef<int64_t> resultExtents =
+        ArrayRef<int64_t>(result.extentKinds)
+            .slice(resultAxis, resultEnd - resultAxis);
+    ArrayRef<int64_t> sourceExtents =
+        ArrayRef<int64_t>(source.extentKinds)
+            .slice(sourceAxis, sourceEnd - sourceAxis);
+    std::optional<SmallVector<int64_t, 4>> resultStrides =
+        getStaticBlockStrides(resultExtents);
+    std::optional<SmallVector<int64_t, 4>> sourceStrides =
+        getStaticBlockStrides(sourceExtents);
+    if (!resultStrides || !sourceStrides)
+      return std::nullopt;
+    int64_t resultVolume, sourceVolume;
+    if (!checkedMul(resultStrides->front(), resultExtents.front(),
+                    resultVolume) ||
+        !checkedMul(sourceStrides->front(), sourceExtents.front(),
+                    sourceVolume) ||
+        resultVolume != sourceVolume)
+      return std::nullopt;
+
+    SmallVector<int64_t, 16> address(space.getNumVars() + 1, 0);
+    for (unsigned local = 0; local < resultExtents.size(); ++local) {
+      unsigned axis = resultAxis + local;
+      address[axis] = -(*resultStrides)[local];
+      if (!addAxisBounds(basis, axis, result.shape.axes[axis], symbolBegin,
+                         numTiles, numSymbols) ||
+          !addContextExpressionToRow(
+              address, result.shape.axes[axis].lowerInclusive,
+              (*resultStrides)[local], symbolBegin, numTiles, numSymbols))
+        return std::nullopt;
+    }
+    for (unsigned local = 0; local < sourceExtents.size(); ++local) {
+      unsigned axis = sourceAxis + local;
+      address[sourceBegin + axis] = (*sourceStrides)[local];
+      if (!addAxisBounds(basis, sourceBegin + axis,
+                         sourceCoordinateBounds[axis], symbolBegin, numTiles,
+                         numSymbols) ||
+          !addContextExpressionToRow(
+              address, sourceCoordinateBounds[axis].lowerInclusive,
+              -(*sourceStrides)[local], symbolBegin, numTiles, numSymbols))
+        return std::nullopt;
+    }
+    basis.addEquality(address);
+    resultAxis = resultEnd;
+    sourceAxis = sourceEnd;
+  }
+  return PresburgerRelation(basis);
 }
 
 static std::optional<TransformationSchedule> tryDirectAffine(
@@ -2075,39 +2273,38 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
     return std::nullopt;
   }
 
-  SmallVector<int64_t, 4> outputExtents, inputExtents, inputLowers;
-  int64_t outputVolume = 1, inputVolume = 1;
+  DenseShape outputShape, inputShape;
   for (const DenseAxisBounds &bounds : denseDomain->bounds) {
-    int64_t extent, lower;
-    if (!staticExtent(bounds, extent, lower)) {
+    std::optional<ScheduleAffineExpr> extent = getZeroBasedExtent(bounds);
+    if (!extent)
+      return std::nullopt;
+    if (!extent->isConstant())
       sawDynamicShape = true;
-      return std::nullopt;
-    }
-    outputExtents.push_back(extent);
-    if (!checkedMul(outputVolume, extent, outputVolume))
-      return std::nullopt;
+    outputShape.axes.push_back(zeroBasedBounds(*extent));
   }
+  SmallVector<DenseAxisBounds, 4> physicalInputBounds;
   for (unsigned input = 0; input < numInputs; ++input) {
     std::optional<ExtractedBounds> bounds = extractBounds(
         relation, inputBegin + input, numTiles, numOutputs, numInputs);
-    int64_t extent, lower;
     if (!bounds)
       return std::nullopt;
-    if (!staticExtent(bounds->bounds, extent, lower)) {
+    std::optional<ScheduleAffineExpr> extent =
+        getZeroBasedExtent(bounds->bounds);
+    if (!extent)
+      return std::nullopt;
+    if (!extent->isConstant())
       sawDynamicShape = true;
-      return std::nullopt;
-    }
-    inputExtents.push_back(extent);
-    inputLowers.push_back(lower);
-    if (!checkedMul(inputVolume, extent, inputVolume))
-      return std::nullopt;
+    inputShape.axes.push_back(zeroBasedBounds(*extent));
+    physicalInputBounds.push_back(bounds->bounds);
   }
 
-  FactorizationEnumeration outputBases =
-      enumerateFactorizations(outputExtents, outputVolume, state.options);
-  FactorizationEnumeration inputBases =
-      enumerateFactorizations(inputExtents, inputVolume, state.options);
-  bool factorizationTruncated = !outputBases.complete || !inputBases.complete;
+  std::optional<BlockedBasisEnumeration> outputBases =
+      enumerateBlockedBases(outputShape.axes, state.options);
+  std::optional<BlockedBasisEnumeration> inputBases =
+      enumerateBlockedBases(inputShape.axes, state.options);
+  if (!outputBases || !inputBases)
+    return std::nullopt;
+  bool factorizationTruncated = !outputBases->complete || !inputBases->complete;
 
   PresburgerRelation normalizeStage =
       buildNormalizeOutputStage(normalized, denseDomain->bounds, numTiles);
@@ -2116,11 +2313,14 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
   zeroBasedToPhysical.compose(normalized);
 
   std::optional<TransformationSchedule> best;
-  for (ArrayRef<int64_t> outputBasisExtents : outputBases.shapes) {
-    bool outputIdentity = sameShape(outputBasisExtents, outputExtents);
-    std::optional<PresburgerRelation> logicalBasis = buildRowMajorBasis(
-        outputExtents, outputBasisExtents,
-        SmallVector<int64_t, 4>(outputBasisExtents.size(), 0), numSymbols);
+  const BlockedBasisCandidate &originalOutputBasis =
+      outputBases->shapes.front();
+  const BlockedBasisCandidate &originalInputBasis = inputBases->shapes.front();
+  for (const BlockedBasisCandidate &outputBasis : outputBases->shapes) {
+    bool outputIdentity = outputBasis.identity;
+    std::optional<PresburgerRelation> logicalBasis =
+        buildBlockedRowMajorBasis(originalOutputBasis, outputBasis,
+                                  outputBasis.shape.axes, numTiles, numSymbols);
     if (!logicalBasis)
       continue;
     PresburgerRelation liftedLogicalBasis =
@@ -2129,8 +2329,8 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
     basisToPhysical.inverse();
     basisToPhysical.compose(zeroBasedToPhysical);
 
-    for (ArrayRef<int64_t> inputBasisExtents : inputBases.shapes) {
-      bool inputIdentity = sameShape(inputBasisExtents, inputExtents);
+    for (const BlockedBasisCandidate &inputBasis : inputBases->shapes) {
+      bool inputIdentity = inputBasis.identity;
       // The direct recognizer already covers the identity/identity pair.
       if (outputIdentity && inputIdentity)
         continue;
@@ -2138,8 +2338,9 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
       std::optional<PresburgerRelation> sourceBasis;
       PresburgerRelation center = basisToPhysical;
       if (!inputIdentity) {
-        sourceBasis = buildRowMajorBasis(inputBasisExtents, inputExtents,
-                                         inputLowers, numSymbols);
+        sourceBasis = buildBlockedRowMajorBasis(inputBasis, originalInputBasis,
+                                                physicalInputBounds, numTiles,
+                                                numSymbols);
         if (!sourceBasis)
           continue;
         PresburgerRelation physicalToBasis = *sourceBasis;
@@ -2151,11 +2352,34 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
           !hasSupportedCoefficients(center.getDisjunct(0)))
         continue;
 
-      SmallVector<int64_t, 4> centerInputLowers(inputBasisExtents.size(), 0);
-      if (inputIdentity)
-        centerInputLowers.assign(inputLowers.begin(), inputLowers.end());
-      KnownStaticCenterBounds centerBounds{
-          outputBasisExtents, inputBasisExtents, centerInputLowers};
+      std::optional<KnownStaticCenterBounds> centerBounds;
+      SmallVector<int64_t, 4> staticOutputExtents, staticInputExtents,
+          staticInputLowers;
+      bool allStatic = true;
+      for (const DenseAxisBounds &bounds : outputBasis.shape.axes) {
+        int64_t extent, lower;
+        if (!staticExtent(bounds, extent, lower)) {
+          allStatic = false;
+          break;
+        }
+        staticOutputExtents.push_back(extent);
+      }
+      ArrayRef<DenseAxisBounds> centerPhysicalBounds =
+          inputIdentity ? ArrayRef<DenseAxisBounds>(physicalInputBounds)
+                        : ArrayRef<DenseAxisBounds>(inputBasis.shape.axes);
+      if (allStatic)
+        for (const DenseAxisBounds &bounds : centerPhysicalBounds) {
+          int64_t extent, lower;
+          if (!staticExtent(bounds, extent, lower)) {
+            allStatic = false;
+            break;
+          }
+          staticInputExtents.push_back(extent);
+          staticInputLowers.push_back(lower);
+        }
+      if (allStatic)
+        centerBounds.emplace(KnownStaticCenterBounds{
+            staticOutputExtents, staticInputExtents, staticInputLowers});
       std::optional<TransformationSchedule> affine =
           tryDirectAffine(center, numTiles, state,
                           /*domainAlreadyProvenDense=*/true, centerBounds);
@@ -2173,12 +2397,7 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
       }
 
       TransformationSchedule candidate(numTiles, normalized, normalized);
-      for (int64_t extent : outputExtents) {
-        ScheduleAffineExpr expression;
-        expression.coefficients.resize(numTiles + numSymbols, 0);
-        expression.constant = extent;
-        candidate.localOutputShape.axes.push_back(zeroBasedBounds(expression));
-      }
+      candidate.localOutputShape = outputShape;
       candidate.decomposedOutputShape = affine->localOutputShape;
       candidate.localInputCarrier = affine->localInputCarrier;
       candidate.crop = affine->crop;
@@ -2187,10 +2406,10 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
       candidate.temporalSlice = affine->temporalSlice;
       candidate.decomposition = affine->decomposition;
       if (!outputIdentity)
-        candidate.outputBasisTransition.emplace(outputBasisExtents,
-                                                outputExtents, *logicalBasis);
+        candidate.outputBasisTransition.emplace(outputBasis.shape, outputShape,
+                                                *logicalBasis);
       if (!inputIdentity)
-        candidate.basisTransition.emplace(inputExtents, inputBasisExtents,
+        candidate.basisTransition.emplace(inputShape, inputBasis.shape,
                                           *sourceBasis);
 
       candidate.proofStages.emplace_back(SchedulePrimitiveKind::NormalizeOutput,
@@ -2260,8 +2479,22 @@ unsigned ScheduleCost::getOperationCount() const {
 BasisTransitionStep::BasisTransitionStep(
     ArrayRef<int64_t> sourceExtents, ArrayRef<int64_t> resultExtents,
     const PresburgerRelation &resultToSource)
-    : sourceExtents(sourceExtents.begin(), sourceExtents.end()),
-      resultExtents(resultExtents.begin(), resultExtents.end()),
+    : resultToSource(resultToSource) {
+  auto appendStaticAxes = [](ArrayRef<int64_t> extents, DenseShape &shape) {
+    for (int64_t extent : extents) {
+      ScheduleAffineExpr expression;
+      expression.constant = extent;
+      shape.axes.push_back(zeroBasedBounds(expression));
+    }
+  };
+  appendStaticAxes(sourceExtents, sourceShape);
+  appendStaticAxes(resultExtents, resultShape);
+}
+
+BasisTransitionStep::BasisTransitionStep(
+    const DenseShape &sourceShape, const DenseShape &resultShape,
+    const PresburgerRelation &resultToSource)
+    : sourceShape(sourceShape), resultShape(resultShape),
       resultToSource(resultToSource) {}
 
 TransformationSchedule::TransformationSchedule(
@@ -2455,7 +2688,8 @@ presburger::analyzeReductionAxisImpact(const TransformationSchedule &schedule,
   if (schedule.basisTransition && schedule.decomposition.axes.empty() &&
       !schedule.window) {
     const BasisTransitionStep &basis = *schedule.basisTransition;
-    if (basis.resultExtents.size() != outputRank || carrierRank != outputRank)
+    if (basis.resultShape.axes.size() != outputRank ||
+        carrierRank != outputRank)
       return std::nullopt;
     for (int axis = isReduction.find_first(); axis >= 0;
          axis = isReduction.find_next(axis)) {

@@ -17,6 +17,17 @@ static PresburgerRelation relation(StringRef text, unsigned numDomain) {
   return parsePresburgerRelationFromPresburgerSet({text}, numDomain);
 }
 
+static SmallVector<int64_t> getStaticShapeExtents(const DenseShape &shape) {
+  SmallVector<int64_t> extents;
+  for (const DenseAxisBounds &axis : shape.axes) {
+    EXPECT_TRUE(axis.lowerInclusive.isConstant());
+    EXPECT_TRUE(axis.upperExclusive.isConstant());
+    extents.push_back(axis.upperExclusive.constant -
+                      axis.lowerInclusive.constant);
+  }
+  return extents;
+}
+
 TEST(IndexRelationScheduleTest, SynthesizesWindowCropAndTemporalSlice) {
   // (t, i) -> (p, k), with i = 8t + 2p + k + 5.
   PresburgerRelation access =
@@ -124,10 +135,12 @@ TEST(IndexRelationScheduleTest, SynthesizesStaticReshape) {
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
   ASSERT_TRUE(result) << result.diagnostic;
   ASSERT_TRUE(result.schedule->basisTransition);
-  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
-            SmallVector<int64_t>({2, 3}));
-  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
-            SmallVector<int64_t>({6}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->sourceShape),
+      SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->resultShape),
+      SmallVector<int64_t>({6}));
   EXPECT_EQ(result.schedule->basisTransition->resultToSource.getNumDomainVars(),
             1u);
   EXPECT_EQ(result.schedule->proofStages.size(), 3u);
@@ -154,9 +167,11 @@ TEST(IndexRelationScheduleTest, FactorsLogicalBasisBeforeTranspose) {
       synthesizeIndexRelationSchedule(access, 0, options);
   ASSERT_TRUE(result) << result.diagnostic;
   ASSERT_TRUE(result.schedule->outputBasisTransition);
-  EXPECT_EQ(result.schedule->outputBasisTransition->resultExtents,
+  EXPECT_EQ(getStaticShapeExtents(
+                result.schedule->outputBasisTransition->resultShape),
             SmallVector<int64_t>({6}));
-  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+  EXPECT_EQ(getStaticShapeExtents(
+                result.schedule->outputBasisTransition->sourceShape),
             SmallVector<int64_t>({2, 3}));
   ASSERT_TRUE(result.schedule->transpose);
   EXPECT_EQ(result.schedule->transpose->resultToSource,
@@ -168,8 +183,7 @@ TEST(IndexRelationScheduleTest, FactorsLogicalBasisBeforeTranspose) {
 
   auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
   ASSERT_TRUE(impact);
-  EXPECT_EQ(impact->reductionOnlyCarrierAxes,
-            SmallVector<unsigned>({0, 1}));
+  EXPECT_EQ(impact->reductionOnlyCarrierAxes, SmallVector<unsigned>({0, 1}));
 }
 
 TEST(IndexRelationScheduleTest, EliminatesRedundantSourceBasis) {
@@ -188,7 +202,8 @@ TEST(IndexRelationScheduleTest, EliminatesRedundantSourceBasis) {
   ASSERT_TRUE(result.schedule->outputBasisTransition);
   EXPECT_FALSE(result.schedule->basisTransition);
   ASSERT_TRUE(result.schedule->window);
-  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+  EXPECT_EQ(getStaticShapeExtents(
+                result.schedule->outputBasisTransition->sourceShape),
             SmallVector<int64_t>({2, 3}));
   EXPECT_EQ(result.schedule->window->outputToInput[0],
             SmallVector<int64_t>({1, 2}));
@@ -214,14 +229,17 @@ TEST(IndexRelationScheduleTest, SynthesizesFullBasisSandwich) {
   ASSERT_TRUE(result.schedule->outputBasisTransition);
   ASSERT_TRUE(result.schedule->window);
   ASSERT_TRUE(result.schedule->basisTransition);
-  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+  EXPECT_EQ(getStaticShapeExtents(
+                result.schedule->outputBasisTransition->sourceShape),
             SmallVector<int64_t>({2, 3}));
   EXPECT_EQ(result.schedule->window->outputToInput[0],
             SmallVector<int64_t>({1, 2}));
-  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
-            SmallVector<int64_t>({6}));
-  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
-            SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->resultShape),
+      SmallVector<int64_t>({6}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->sourceShape),
+      SmallVector<int64_t>({2, 3}));
   EXPECT_EQ(result.schedule->cost.getOperationCount(), 3u);
   EXPECT_TRUE(result.schedule->provenOptimalWithinBudget);
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
@@ -241,10 +259,12 @@ TEST(IndexRelationScheduleTest, StaticReshapeIgnoresConstraintScaling) {
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
   ASSERT_TRUE(result) << result.diagnostic;
   ASSERT_TRUE(result.schedule->basisTransition);
-  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
-            SmallVector<int64_t>({2, 3}));
-  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
-            SmallVector<int64_t>({6}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->sourceShape),
+      SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->resultShape),
+      SmallVector<int64_t>({6}));
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
@@ -259,10 +279,12 @@ TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
   ASSERT_TRUE(result) << result.diagnostic;
   ASSERT_TRUE(result.schedule->basisTransition);
-  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
-            SmallVector<int64_t>({2, 4}));
-  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
-            SmallVector<int64_t>({8}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->sourceShape),
+      SmallVector<int64_t>({2, 4}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->resultShape),
+      SmallVector<int64_t>({8}));
   ASSERT_TRUE(result.schedule->temporalSlice);
   ASSERT_EQ(result.schedule->temporalSlice->origins.size(), 2u);
   EXPECT_EQ(result.schedule->temporalSlice->origins[0].coefficients,
@@ -334,6 +356,85 @@ TEST(IndexRelationScheduleTest, PreservesDynamicAtomicShape) {
       result.schedule->localOutputShape.axes[0].upperExclusive;
   EXPECT_EQ(extent.constant, 0);
   EXPECT_EQ(extent.coefficients, SmallVector<int64_t>({1}));
+}
+
+TEST(IndexRelationScheduleTest, FactorsStaticBlockAfterDynamicAxis) {
+  // The N axis is already decomposed and remains atomic. Only the explicit
+  // static block [2, 3] is flattened to 6.
+  PresburgerRelation access =
+      relation("(b, i, j, ob, k)[N] : (N - 1 >= 0, b >= 0, N - 1 - b >= 0, "
+               "i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "ob >= 0, N - 1 - ob >= 0, k >= 0, 5 - k >= 0, "
+               "b - ob == 0, 3 * i + j - k == 0)",
+               3);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  const BasisTransitionStep &basis = *result.schedule->basisTransition;
+  ASSERT_EQ(basis.sourceShape.axes.size(), 3u);
+  ASSERT_EQ(basis.resultShape.axes.size(), 2u);
+  EXPECT_EQ(basis.sourceShape.axes[0].upperExclusive.coefficients,
+            SmallVector<int64_t>({1}));
+  EXPECT_EQ(basis.resultShape.axes[0].upperExclusive.coefficients,
+            SmallVector<int64_t>({1}));
+  EXPECT_EQ(basis.sourceShape.axes[1].upperExclusive.constant, 2);
+  EXPECT_EQ(basis.sourceShape.axes[2].upperExclusive.constant, 3);
+  EXPECT_EQ(basis.resultShape.axes[1].upperExclusive.constant, 6);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
+TEST(IndexRelationScheduleTest, FactorsBlocksAcrossMultipleDynamicBarriers) {
+  // Preprocessing exposed [M, 6, N, 7]. The synthesizer may refactor 6 while
+  // carrying both M and N identically; it does not inspect M or N for radices.
+  PresburgerRelation access =
+      relation("(bm, i, j, bn, q, om, k, on, r)[M, N] : ("
+               "M - 1 >= 0, N - 1 >= 0, "
+               "bm >= 0, M - 1 - bm >= 0, i >= 0, 1 - i >= 0, "
+               "j >= 0, 2 - j >= 0, bn >= 0, N - 1 - bn >= 0, "
+               "q >= 0, 6 - q >= 0, om >= 0, M - 1 - om >= 0, "
+               "k >= 0, 5 - k >= 0, on >= 0, N - 1 - on >= 0, "
+               "r >= 0, 6 - r >= 0, bm - om == 0, 3 * i + j - k == 0, "
+               "bn - on == 0, q - r == 0)",
+               5);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  const BasisTransitionStep &basis = *result.schedule->basisTransition;
+  EXPECT_EQ(basis.sourceShape.axes.size(), 5u);
+  EXPECT_EQ(basis.resultShape.axes.size(), 4u);
+  EXPECT_EQ(basis.sourceShape.axes[0].upperExclusive.coefficients,
+            SmallVector<int64_t>({1, 0}));
+  EXPECT_EQ(basis.sourceShape.axes[3].upperExclusive.coefficients,
+            SmallVector<int64_t>({0, 1}));
+  EXPECT_EQ(basis.resultShape.axes[0].upperExclusive.coefficients,
+            SmallVector<int64_t>({1, 0}));
+  EXPECT_EQ(basis.resultShape.axes[2].upperExclusive.coefficients,
+            SmallVector<int64_t>({0, 1}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
+TEST(IndexRelationScheduleTest, DoesNotInferRadixInsideDynamicExtent) {
+  // A preprocessing pass must expose [N, 6]. The affine extent 6*N remains
+  // atomic here, so this relation is outside the synthesis grammar.
+  PresburgerRelation access =
+      relation("(b, i, j, o)[N] : (N - 1 >= 0, b >= 0, N - 1 - b >= 0, "
+               "i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "o >= 0, 6 * N - 1 - o >= 0, 6 * b + 3 * i + j - o == 0)",
+               3);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  EXPECT_FALSE(result);
 }
 
 TEST(IndexRelationScheduleTest, PreservesTileDependentRaggedShape) {

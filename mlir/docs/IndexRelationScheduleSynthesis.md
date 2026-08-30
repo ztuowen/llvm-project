@@ -30,7 +30,7 @@ normalize logical output
   -> temporal slice
   -> optional transpose or generalized window
   -> crop
-  -> optional static source reshape
+  -> optional constant-radix source reshape
 ```
 
 The direct-affine, pure-static-reshape, and source-flattened affine forms have
@@ -191,7 +191,7 @@ carrier = M * global
 input = carrier + constant crop
 ```
 
-## Static reshape forms
+## Constant-radix reshape forms
 
 An exact row-major reshape is legal when source and result bounds are static,
 their volumes are equal, and their zero-based linearized addresses are equal.
@@ -209,9 +209,15 @@ The logical window and temporal slice target `flat`; the basis relation maps
 `flat` back to physical coordinates. These primitive relations are composed
 and checked like the direct form.
 
-Dynamic row-major basis transitions are not synthesized. A caller may expose
-already-decomposed constant-radix dimensions in the relation; otherwise the
-dynamic axis stays atomic or synthesis returns `UnsupportedDynamicRadix`.
+Dynamic affine axes are atomic barriers. The bounded basis search may carry
+them identically while independently refactoring contiguous static blocks, for
+example `[N, 6] <-> [N, 2, 3]`. With multiple dynamic axes, `[M, 6, N, 7]` has
+two independent static blocks; factorization never crosses `M` or `N`.
+
+Constant radices embedded inside a dynamic extent must be exposed by a
+preprocessing pass. An extent written as `6*N` is not split by this
+synthesizer; preprocessing must represent it as the separate axes `[N, 6]`.
+The same rule applies independently to inputs such as `[6*M, 7*N]`.
 
 For a static volume, complete-bounded search includes the original shape, the
 flat shape, and every ordered factorization up to `maxRank` whose enumerated

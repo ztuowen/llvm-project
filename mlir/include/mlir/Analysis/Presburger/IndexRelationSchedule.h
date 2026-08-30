@@ -68,15 +68,21 @@ struct DenseShape {
   llvm::SmallVector<DenseAxisBounds, 4> axes;
 };
 
-/// A row-major basis change.  v1 emits this for an exact static reshape.  The
-/// relation is oriented result-coordinates -> source-coordinates.
+/// A row-major basis change. Dynamic affine axes are carried identically and
+/// act as barriers between independently factorable static blocks. Constant
+/// radix decomposition inside a dynamic extent must be performed before
+/// synthesis. The relation is oriented result-coordinates ->
+/// source-coordinates.
 struct BasisTransitionStep {
-  llvm::SmallVector<int64_t, 4> sourceExtents;
-  llvm::SmallVector<int64_t, 4> resultExtents;
+  DenseShape sourceShape;
+  DenseShape resultShape;
   PresburgerRelation resultToSource;
 
   BasisTransitionStep(llvm::ArrayRef<int64_t> sourceExtents,
                       llvm::ArrayRef<int64_t> resultExtents,
+                      const PresburgerRelation &resultToSource);
+  BasisTransitionStep(const DenseShape &sourceShape,
+                      const DenseShape &resultShape,
                       const PresburgerRelation &resultToSource);
 };
 

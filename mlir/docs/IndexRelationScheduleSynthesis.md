@@ -22,28 +22,48 @@ status; it never returns a masked or conditional approximation.
 
 ## Supported grammar
 
-The implementation recognizes three canonical forms:
+The v1 grammar is a row-major basis sandwich around one affine center:
 
-1. a directly affine crop/window/permutation/temporal slice;
-2. one exact static row-major reshape; or
-3. a static row-major source flatten outside the tile, followed by an affine
-   window and temporal slice.
+```text
+normalize logical output
+  -> optional static output reshape
+  -> temporal slice
+  -> optional transpose or generalized window
+  -> crop
+  -> optional static source reshape
+```
+
+The direct-affine, pure-static-reshape, and source-flattened affine forms have
+specialized recognizers because they avoid composed-relation search. The
+general recognizer enumerates ordered static factorizations on both sides of
+the affine center. This admits, for example, a flat logical output reshaped to
+two axes, transposed, and then viewed in the physical input basis.
+
+Arbitrary consecutive row-major reshapes on one side of the affine center
+collapse to a single equal-volume basis transition. Unit axes are omitted from
+enumeration because they are semantically inert and cannot improve the v1 cost
+order. Thus one optional transition per side covers arbitrary intermediate
+reshape chains in this grammar; it does not cover a second non-affine operation
+separated from the center by another reshape.
 
 Proof stages are oriented in access direction:
 
 ```text
 NormalizeOutput
+  -> optional output BasisTransition
   -> TemporalSlice
   -> optional Transpose
   -> Window
   -> Crop
-  -> optional BasisTransition
+  -> optional source BasisTransition
 ```
 
 Identity relations may remain in `proofStages` so the proof is explicit, while
 identity operation descriptors are omitted. A generalized window carries an
 arbitrary constant axis matrix and absorbs a redundant permutation. A
-`TransposeStep` is emitted for a pure permutation.
+`TransposeStep` is emitted for a pure permutation. Composed candidates may
+contain an additional identity `NormalizeOutput` proof stage at the affine
+center boundary; this is proof structure, not a materialized operation.
 
 ## Relation-only inputs
 
@@ -80,9 +100,13 @@ The implementation uses these Presburger primitives as semantic machinery:
 5. Symbolic integer lexicographic optimization derives semantic per-axis
    minima and maxima. Identical affine optima split into several implementation
    pieces are coalesced semantically.
-6. `PresburgerRelation::compose` constructs the relation represented by the
+6. Static composed centers may interpolate an affine candidate from the origin
+   and unit points, or enumerate extent-compatible permutations. These are
+   discovery mechanisms only; they cannot accept a schedule without the final
+   exact relation proof.
+7. `PresburgerRelation::compose` constructs the relation represented by the
    returned primitive stages.
-7. `PresburgerRelation::isEqual` is the final soundness boundary.
+8. `PresburgerRelation::isEqual` is the final soundness boundary.
 
 All descriptor coefficients are checked before narrowing to `int64_t`, and
 schedule arithmetic uses checked addition and multiplication.
@@ -189,6 +213,12 @@ Dynamic row-major basis transitions are not synthesized. A caller may expose
 already-decomposed constant-radix dimensions in the relation; otherwise the
 dynamic axis stays atomic or synthesis returns `UnsupportedDynamicRadix`.
 
+For a static volume, complete-bounded search includes the original shape, the
+flat shape, and every ordered factorization up to `maxRank` whose enumerated
+radices do not exceed `maxParameterMagnitude`. Original and flat shapes remain
+eligible even if their extent exceeds that radix bound. Enumeration and exact
+proof attempts are capped; reaching either cap prevents an optimality claim.
+
 ## Dense carrier shape and holes
 
 For carrier axis `i`, the zero-based storage extent is:
@@ -208,31 +238,59 @@ M, N, K, or contraction roles.
 
 ## Neighboring reductions
 
-Contraction recognition is separate. A neighboring operation supplies
-reduction axes on the decomposed output domain to
-`analyzeReductionAxisImpact`.
+Contraction recognition is separate. `localOutputShape` describes the original
+logical box, while `decomposedOutputShape` describes the optional output basis
+used by the affine center. A neighboring operation supplies reduction axes on
+that decomposed output domain to `analyzeReductionAxisImpact`.
 
-Without a basis transition, the helper reports contributions and carrier axes
-whose contributors are all reduced. Across a pure row-major reshape it accepts
-only a reduction suffix aligned to source-axis boundaries. For a window before
-a reshape, all contributors must be reduced before physical source axes are
-fully reduced. Ambiguous cases return `std::nullopt`.
+Without a source basis transition, the helper reports contributions and
+carrier axes whose contributors are all reduced. Across a pure row-major
+reshape it accepts only a reduction suffix aligned to source-axis boundaries.
+Across a window followed by a source reshape, the local carrier must cover the
+entire result basis and the fully reduced carrier axes must form an aligned
+suffix. A partial or holed flattened window cannot establish that a physical
+source axis is fully reduced and returns `std::nullopt`.
 
 ## Cost and search guarantees
 
-Identity descriptors are omitted and canonical forms are tried in a fixed
-low-operation-count order. Temporal integer solutions prefer one nonzero
-logical coordinate. Generalized windows absorb nonessential transposes.
+Identity descriptors are omitted. Temporal integer solutions prefer one
+nonzero logical coordinate. Generalized windows absorb nonessential
+transposes. Candidates are compared lexicographically by:
 
-This is target-independent canonicalization, not a proof of globally minimal
-runtime cost. `provenOptimalWithinBudget` is currently always `false`. A target
-selector may fold crops into window descriptors or absorb permutations into
-loads and consumers, but every rewrite must preserve or re-prove the relation.
+```text
+materialized operation count,
+transpose count,
+basis-transition count,
+window count,
+temporal-slice count,
+crop count,
+proof-stage count
+```
 
-Budgets count deterministic candidate and exact-proof attempts. Heuristic
-failure returns `NoCandidateFound`; complete-bounded mode exhausts the three
-declared recognizers and returns `NotRepresentableWithinGrammar`. Neither mode
-claims optimality over arbitrary intermediate reshapes.
+This is a target-independent abstract cost, not a claim about target runtime.
+In `CompleteBounded` mode, `provenOptimalWithinBudget` is true only after every
+candidate in the declared finite radix/rank grammar was examined and all proof
+budgets remained available. A zero-operation result is immediately optimal.
+Heuristic mode returns the first canonical success and does not claim
+optimality. A target selector may fold crops into windows or absorb
+permutations into loads and consumers, but every rewrite must preserve or
+re-prove the relation.
+
+For static centers without tile or symbol context, origin/unit interpolation
+followed by exact equality makes affine classification complete within the
+coefficient grammar. For a context-dependent composed center, failure of the
+syntactic equality/SNF extractor is conservatively marked inconclusive. Such a
+search may still return a sound best candidate, but it does not set
+`provenOptimalWithinBudget`; without any candidate it returns `NoCandidateFound`
+rather than claiming `NotRepresentableWithinGrammar`.
+
+Budgets count deterministic affine-center candidates and exact-proof attempts;
+factorization generation is also memory-capped from the spatial-candidate
+budget. If a sound schedule was found before a budget was exhausted, it may be
+returned with `provenOptimalWithinBudget == false` and a truncation diagnostic.
+Without a sound schedule, budget exhaustion has its dedicated status.
+Heuristic failure returns `NoCandidateFound`; exhaustive complete-bounded
+failure returns `NotRepresentableWithinGrammar`.
 
 ## Synthesis outline
 
@@ -241,21 +299,28 @@ validate one input disjunct, ranks, and coefficient range
 normalize existential locals to division locals; reject a piecewise result
 reorient (tile,input)->output into (tile,output)->input
 
-for direct affine, static reshape, and flattened-source affine forms:
+try the direct affine and canonical static fast paths
+
+enumerate bounded ordered output and source radix factorizations:
   consume a candidate budget unit
-  derive or recognize exact dense bounds
+  build exact row-major basis relations around the affine center
+  simplify the composed center and derive exact dense bounds
   canonicalize equality rows with GCD normalization and HNF
-  extract the constant access/window matrix
+  extract the constant access/window matrix; use semantic affine recovery,
+    exact-checked static interpolation, or permutation enumeration when
+    composition hides coordinate equalities
   solve dynamic temporal origins with sparse search and SNF
   construct exact primitive relations
   compose primitive relations in access order
   consume a proof budget unit
   require composed.isEqual(normalized access)
-  derive local output shape, dense carrier shape, holes, and lineage
+  derive logical/decomposed output shapes, dense carrier shape, holes, lineage
   omit identity operation descriptors and compute abstract operation count
-  return the proof-carrying schedule
+  retain the best candidate under the v1 lexicographic cost
 
-return the precise validation, budget, padding, dynamic-radix, or grammar status
+return the best proof-carrying schedule and whether bounded optimality was
+proved, or the precise validation, budget, padding, dynamic-radix, or grammar
+status
 ```
 
 ## Soundness obligations
@@ -274,8 +339,9 @@ A successful schedule satisfies:
    integer image of the window matrix.
 6. **Carrier isolation:** carrier holes remain outside the exact logical access
    relation.
-7. **Honest metadata:** reduction lineage is structural, and no optimality or
-   contraction semantics are inferred.
+7. **Honest metadata:** reduction lineage is structural, contraction semantics
+   are never inferred, and optimality is claimed only within the finite
+   recognizer grammar and available budgets.
 
 `verifyIndexRelationSchedule` recomposes `proofStages` and checks both required
 equalities. It does not trust cached `reconstructedAccess` alone.
@@ -286,5 +352,5 @@ The routine aborts cleanly for piecewise relations, non-box logical domains,
 non-affine extrema, missing physical bounds, implicit padding, broadcasts,
 negative/reversing window coefficients, nonintegral temporal factorization,
 dynamic inferred reshapes, unsupported coefficient magnitudes, and maps outside
-the three canonical forms. Dense carrier holes are the one supported
+the bounded basis-sandwich grammar. Dense carrier holes are the one supported
 overapproximation, and they never weaken exact logical relation equality.

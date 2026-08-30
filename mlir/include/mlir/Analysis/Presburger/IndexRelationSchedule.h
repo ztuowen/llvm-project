@@ -44,6 +44,8 @@ struct ScheduleSynthesisOptions {
   unsigned maxWindowRank = 3;
   unsigned maxSpatialCandidates = 10000;
   unsigned maxExactProofs = 128;
+  /// Caps both affine-center coefficients and enumerated intermediate static
+  /// radices. The original and flat basis shapes are always considered.
   unsigned maxParameterMagnitude = 64;
 };
 
@@ -163,7 +165,17 @@ struct ReductionAxisImpact {
 struct TransformationSchedule {
   unsigned numTileVariables;
   DenseShape localOutputShape;
+  /// Shape on which temporal slicing, transpose/window extraction, and axis
+  /// lineage operate. This differs from localOutputShape when an output-side
+  /// row-major basis transition was selected.
+  DenseShape decomposedOutputShape;
   DenseCarrier localInputCarrier;
+  /// Optional reshape from the normalized logical output shape to the
+  /// decomposed output shape. In access direction its relation is oriented
+  /// localOutputShape -> decomposedOutputShape.
+  std::optional<BasisTransitionStep> outputBasisTransition;
+  /// Optional reshape from the local carrier basis to the physical input
+  /// shape. In access direction its relation is oriented carrier -> input.
   std::optional<BasisTransitionStep> basisTransition;
   std::optional<CropStep> crop;
   std::optional<WindowStep> window;
@@ -174,6 +186,9 @@ struct TransformationSchedule {
   PresburgerRelation normalizedAccess;
   PresburgerRelation reconstructedAccess;
   ScheduleCost cost;
+  /// True only for the zero-operation lower bound or after CompleteBounded
+  /// mode exhausts every candidate in the declared finite recognizer grammar
+  /// without hitting a search or proof budget.
   bool provenOptimalWithinBudget = false;
 
   TransformationSchedule(unsigned numTileVariables,
@@ -210,9 +225,12 @@ synthesizeIndexRelationSchedule(const PresburgerRelation &access,
 bool verifyIndexRelationSchedule(const TransformationSchedule &schedule);
 
 /// Analyze reduction axes supplied by an adjacent operation.  This does not
-/// recognize a contraction or attach semantic roles.  A reshape can be mapped
-/// only when the reduction is a row-major suffix aligned to source-axis
-/// boundaries; otherwise std::nullopt is returned.
+/// recognize a contraction or attach semantic roles. The axes are expressed
+/// on `decomposedOutputShape`, so a caller that selected an output basis can
+/// supply the neighboring operation's already-decomposed reduction axes.
+/// A source reshape can be mapped only when fully reduced carrier axes form a
+/// row-major suffix aligned to source-axis boundaries; otherwise std::nullopt
+/// is returned.
 std::optional<ReductionAxisImpact>
 analyzeReductionAxisImpact(const TransformationSchedule &schedule,
                            llvm::ArrayRef<unsigned> reductionOutputAxes);

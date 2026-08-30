@@ -138,6 +138,98 @@ TEST(IndexRelationScheduleTest, SynthesizesStaticReshape) {
   EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
 }
 
+TEST(IndexRelationScheduleTest, FactorsLogicalBasisBeforeTranspose) {
+  // Flat o is first reshaped to [2, 3], then transposed to physical [3, 2]:
+  //   j = o floordiv 3, i = o mod 3.
+  // Neither a direct affine map from o to (i, j) nor a single row-major
+  // source reshape can represent this relation.
+  PresburgerRelation access =
+      relation("(i, j, o) : (i >= 0, 2 - i >= 0, j >= 0, 1 - j >= 0, "
+               "o >= 0, 5 - o >= 0, 3 * j + i - o == 0)",
+               2);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->outputBasisTransition);
+  EXPECT_EQ(result.schedule->outputBasisTransition->resultExtents,
+            SmallVector<int64_t>({6}));
+  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 3}));
+  ASSERT_TRUE(result.schedule->transpose);
+  EXPECT_EQ(result.schedule->transpose->resultToSource,
+            SmallVector<unsigned>({1, 0}));
+  EXPECT_EQ(result.schedule->decomposedOutputShape.axes.size(), 2u);
+  EXPECT_TRUE(result.schedule->provenOptimalWithinBudget);
+  EXPECT_EQ(result.schedule->cost.getOperationCount(), 2u);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  ASSERT_TRUE(impact);
+  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+}
+
+TEST(IndexRelationScheduleTest, EliminatesRedundantSourceBasis) {
+  // o -> reshape [2, 3] -> transpose [3, 2] -> reshape [6] -> i.
+  // With q = o floordiv 3, i = 2 * (o mod 3) + q = 2*o - 5*q.
+  PresburgerRelation access =
+      relation("(i, o) : (i >= 0, 5 - i >= 0, o >= 0, 5 - o >= 0, "
+               "i - 2 * o + 5 * (o floordiv 3) == 0)",
+               1);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->outputBasisTransition);
+  EXPECT_FALSE(result.schedule->basisTransition);
+  ASSERT_TRUE(result.schedule->window);
+  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(result.schedule->window->outputToInput[0],
+            SmallVector<int64_t>({1, 2}));
+  EXPECT_EQ(result.schedule->cost.getOperationCount(), 2u);
+  EXPECT_TRUE(result.schedule->provenOptimalWithinBudget);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
+TEST(IndexRelationScheduleTest, SynthesizesFullBasisSandwich) {
+  // o -> reshape [2, 3] -> z = a0 + 2*a1 -> reshape z to physical [2, 3].
+  // Neither source coordinates nor z are affine in the original flat o.
+  PresburgerRelation access =
+      relation("(i, j, o) : (i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "o >= 0, 5 - o >= 0, "
+               "3 * i + j - 2 * o + 5 * (o floordiv 3) == 0)",
+               2);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->outputBasisTransition);
+  ASSERT_TRUE(result.schedule->window);
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_EQ(result.schedule->outputBasisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(result.schedule->window->outputToInput[0],
+            SmallVector<int64_t>({1, 2}));
+  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
+            SmallVector<int64_t>({6}));
+  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(result.schedule->cost.getOperationCount(), 3u);
+  EXPECT_TRUE(result.schedule->provenOptimalWithinBudget);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  ASSERT_TRUE(impact);
+  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+}
+
 TEST(IndexRelationScheduleTest, StaticReshapeIgnoresConstraintScaling) {
   PresburgerRelation access =
       relation("(i, j, o) : (2 * i >= 0, 2 - 2 * i >= 0, "
@@ -182,9 +274,9 @@ TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
   EXPECT_EQ(result.schedule->proofStages.size(), 5u);
 
-  auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
-  ASSERT_TRUE(impact);
-  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+  // The window covers only half of the flattened [2, 4] source. It is not
+  // sound to claim that either physical source axis is fully reduced.
+  EXPECT_FALSE(analyzeReductionAxisImpact(*result.schedule, {0, 1}));
 }
 
 TEST(IndexRelationScheduleTest, FlattenedWindowUsesCanonicalEqualityLattice) {
@@ -277,6 +369,19 @@ TEST(IndexRelationScheduleTest, RejectsImplicitPadding) {
   EXPECT_EQ(result.status, ScheduleSynthesisStatus::UnsupportedImplicitPadding);
 }
 
+TEST(IndexRelationScheduleTest, RejectsMissingExplicitPhysicalBounds) {
+  PresburgerRelation access =
+      relation("(i, o) : (o >= 0, 3 - o >= 0, i - o == 0)", 1);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(result.status,
+            ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
+}
+
 TEST(IndexRelationScheduleTest, RejectsPiecewiseAndReportsBudgets) {
   PresburgerRelation piecewise = parsePresburgerRelationFromPresburgerSet(
       {"(i, o) : (i == 0, o == 0)", "(i, o) : (i == 1, o == 1)"}, 1);
@@ -298,6 +403,25 @@ TEST(IndexRelationScheduleTest, RejectsPiecewiseAndReportsBudgets) {
             ScheduleSynthesisStatus::ProofBudgetExceeded);
 }
 
+TEST(IndexRelationScheduleTest, ReturnsSoundBestWhenOptimalSearchIsTruncated) {
+  PresburgerRelation access =
+      relation("(i, j, x, y) : (i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "x >= 0, 2 - x >= 0, y >= 0, 1 - y >= 0, "
+               "i - y == 0, j - x == 0)",
+               2);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+  options.maxSpatialCandidates = 1;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_TRUE(result.schedule->transpose);
+  EXPECT_FALSE(result.schedule->provenOptimalWithinBudget);
+  EXPECT_FALSE(result.diagnostic.empty());
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
 TEST(IndexRelationScheduleTest, CanonicalizesEqualityLatticeWithHNF) {
   PresburgerRelation access =
       relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
@@ -311,7 +435,7 @@ TEST(IndexRelationScheduleTest, CanonicalizesEqualityLatticeWithHNF) {
   EXPECT_FALSE(result.schedule->window);
 }
 
-TEST(IndexRelationScheduleTest, RejectsNonIntegralTemporalFactorization) {
+TEST(IndexRelationScheduleTest, DoesNotOverclaimNonIntegralFactorization) {
   // i = t + 2*p cannot move t into an integer slice of logical p. The SNF
   // image test rejects it instead of silently rounding a slice origin.
   PresburgerRelation access =
@@ -324,8 +448,8 @@ TEST(IndexRelationScheduleTest, RejectsNonIntegralTemporalFactorization) {
   ScheduleSynthesisResult result =
       synthesizeIndexRelationSchedule(access, 1, options);
   EXPECT_FALSE(result);
-  EXPECT_EQ(result.status,
-            ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
+  EXPECT_EQ(result.status, ScheduleSynthesisStatus::NoCandidateFound);
+  EXPECT_NE(result.diagnostic.find("inconclusive"), std::string::npos);
 }
 
 TEST(IndexRelationScheduleTest, SmithNormalFormFindsMultiAxisSlice) {

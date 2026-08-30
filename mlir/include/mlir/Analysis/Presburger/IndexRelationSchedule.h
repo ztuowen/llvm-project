@@ -107,7 +107,9 @@ struct TransposeStep {
 
 /// Per-logical-axis origin over tile variables and symbols after output
 /// normalization and before transpose/window extraction. Constant physical
-/// input offsets are canonicalized into CropStep.
+/// input offsets normally remain in CropStep, but may be moved into these
+/// origins when an existing temporal slice can absorb the complete offset
+/// through the window matrix.
 struct TemporalSliceStep {
   llvm::SmallVector<ScheduleAffineExpr, 4> origins;
 };

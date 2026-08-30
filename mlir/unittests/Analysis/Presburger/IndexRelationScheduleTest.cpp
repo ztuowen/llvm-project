@@ -79,6 +79,27 @@ TEST(IndexRelationScheduleTest, KeepsNonintegralConstantCrop) {
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
+TEST(IndexRelationScheduleTest, KeepsCropVectorWhenOnlyOneAxisIsIntegral) {
+  // The dynamic origin [2*t, 3*t] factors through diag(2, 3). Although the
+  // second constant offset is individually representable, the complete crop
+  // vector [1, 3] is not, so neither component is moved into the slice.
+  PresburgerRelation access =
+      relation("(t, x, y, p, q) : (t >= 0, 1 - t >= 0, x >= 0, 7 - x >= 0, "
+               "y >= 0, 10 - y >= 0, p >= 0, 1 - p >= 0, "
+               "q >= 0, 1 - q >= 0, x - 2 * t - 2 * p - 1 == 0, "
+               "y - 3 * t - 3 * q - 3 == 0)",
+               3);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->temporalSlice);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[0].constant, 0);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[1].constant, 0);
+  ASSERT_TRUE(result.schedule->crop);
+  EXPECT_EQ(result.schedule->crop->offsets, SmallVector<int64_t>({1, 3}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
 TEST(IndexRelationScheduleTest, FoldsConstantLogicalLowerBoundIntoCrop) {
   PresburgerRelation access =
       relation("(i, o) : (i >= 0, 15 - i >= 0, o - 5 >= 0, 7 - o >= 0, "

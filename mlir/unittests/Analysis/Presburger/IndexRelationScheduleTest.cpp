@@ -543,6 +543,8 @@ TEST(IndexRelationScheduleTest, DoesNotHoistTileDependentBasis) {
   ScheduleSynthesisResult result =
       synthesizeIndexRelationSchedule(access, 1, options);
   EXPECT_FALSE(result);
+  EXPECT_EQ(result.status,
+            ScheduleSynthesisStatus::UnsupportedTileDependentBasis);
 }
 
 TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {

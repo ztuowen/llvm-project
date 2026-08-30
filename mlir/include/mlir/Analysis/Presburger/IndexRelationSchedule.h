@@ -28,6 +28,7 @@ enum class ScheduleSynthesisStatus {
   UnsupportedPiecewiseRelation,
   UnsupportedLocalDivision,
   UnsupportedDynamicRadix,
+  UnsupportedTileDependentBasis,
   UnsupportedImplicitPadding,
   NoCandidateFound,
   NotRepresentableWithinGrammar,

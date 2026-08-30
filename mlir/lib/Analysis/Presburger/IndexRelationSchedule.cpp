@@ -33,6 +33,7 @@ struct SynthesisState {
   unsigned proofs = 0;
   ScheduleSynthesisStatus budgetStatus = ScheduleSynthesisStatus::Success;
   bool sawImplicitPadding = false;
+  bool sawTileDependentBasis = false;
   bool searchWasInconclusive = false;
 
   bool hasCandidateBudget() {
@@ -2438,18 +2439,28 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
     bool outputBasisAllowed =
         outputIdentity || (!shapeDependsOnTiles(outputShape, numTiles) &&
                            !shapeDependsOnTiles(outputBasis.shape, numTiles));
+    auto inputBasisAllowed = [&](const BlockedBasisCandidate &inputBasis) {
+      return inputBasis.identity ||
+             (!shapeDependsOnTiles(inputShape, numTiles) &&
+              !shapeDependsOnTiles(inputBasis.shape, numTiles));
+    };
+    bool hasTileDependentPair = llvm::any_of(
+        inputBases->shapes, [&](const BlockedBasisCandidate &inputBasis) {
+          return !(outputIdentity && inputBasis.identity) &&
+                 (!outputBasisAllowed || !inputBasisAllowed(inputBasis));
+        });
     bool hasAdmissiblePair =
         outputBasisAllowed &&
-        llvm::any_of(
-            inputBases->shapes, [&](const BlockedBasisCandidate &inputBasis) {
-              if (outputIdentity && inputBasis.identity)
-                return false;
-              return inputBasis.identity ||
-                     (!shapeDependsOnTiles(inputShape, numTiles) &&
-                      !shapeDependsOnTiles(inputBasis.shape, numTiles));
+        llvm::any_of(inputBases->shapes,
+                     [&](const BlockedBasisCandidate &inputBasis) {
+                       if (outputIdentity && inputBasis.identity)
+                         return false;
+              return inputBasisAllowed(inputBasis);
             });
-    if (!hasAdmissiblePair)
+    if (!hasAdmissiblePair) {
+      state.sawTileDependentBasis |= hasTileDependentPair;
       continue;
+    }
     // Avoid constructing the shared output-side relation when no basis-pair
     // candidate can be examined.
     if (!state.hasCandidateBudget())
@@ -2672,6 +2683,8 @@ presburger::stringifyScheduleSynthesisStatus(ScheduleSynthesisStatus status) {
     return "unresolved local division is unsupported";
   case ScheduleSynthesisStatus::UnsupportedDynamicRadix:
     return "dynamic radix decomposition needs a usable witness";
+  case ScheduleSynthesisStatus::UnsupportedTileDependentBasis:
+    return "a basis transition cannot depend on tile variables";
   case ScheduleSynthesisStatus::UnsupportedImplicitPadding:
     return "implicit padding is unsupported";
   case ScheduleSynthesisStatus::NoCandidateFound:
@@ -2794,6 +2807,10 @@ ScheduleSynthesisResult presburger::synthesizeIndexRelationSchedule(
                        "the dense logical box reaches outside the source "
                        "domain",
                        state);
+  if (state.sawTileDependentBasis)
+    return makeFailure(
+        ScheduleSynthesisStatus::UnsupportedTileDependentBasis,
+        "the required basis transition depends on tile variables", state);
   if (sawDynamicShape)
     return makeFailure(ScheduleSynthesisStatus::UnsupportedDynamicRadix,
                        "dynamic reshape is not explicitly decomposed into "

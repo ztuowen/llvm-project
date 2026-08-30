@@ -570,11 +570,13 @@ TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {
 }
 
 TEST(IndexRelationScheduleTest, IdentifiesHoledCarrierAxesIndividually) {
-  // x densely covers [0, 4), while y reaches only {0, 2} inside [0, 3).
+  // x densely covers [0, 4), while y reaches only {0, 2} inside [0, 3). The
+  // high-stride s contribution is inert because s has extent one.
   PresburgerRelation access =
-      relation("(x, y, p, k, j) : (x >= 0, 3 - x >= 0, y >= 0, 2 - y >= 0, "
+      relation("(x, y, p, k, s, j) : (x >= 0, 3 - x >= 0, y >= 0, 2 - y >= 0, "
                "p >= 0, 1 - p >= 0, k >= 0, 1 - k >= 0, "
-               "j >= 0, 1 - j >= 0, x - 2 * p - k == 0, y - 2 * j == 0)",
+               "s >= 0, -s >= 0, j >= 0, 1 - j >= 0, "
+               "x - 2 * p - k - 5 * s == 0, y - 2 * j == 0)",
                2);
 
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
@@ -584,11 +586,11 @@ TEST(IndexRelationScheduleTest, IdentifiesHoledCarrierAxesIndividually) {
   EXPECT_FALSE(carrier.axesMayContainUnobservedElements.test(0));
   EXPECT_TRUE(carrier.axesMayContainUnobservedElements.test(1));
 
-  auto denseReduction = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  auto denseReduction = analyzeReductionAxisImpact(*result.schedule, {0, 1, 2});
   ASSERT_TRUE(denseReduction);
   EXPECT_EQ(denseReduction->reductionOnlyCarrierAxes,
             SmallVector<unsigned>({0}));
-  auto holedReduction = analyzeReductionAxisImpact(*result.schedule, {2});
+  auto holedReduction = analyzeReductionAxisImpact(*result.schedule, {3});
   ASSERT_TRUE(holedReduction);
   EXPECT_EQ(holedReduction->reductionOnlyCarrierAxes,
             SmallVector<unsigned>({1}));

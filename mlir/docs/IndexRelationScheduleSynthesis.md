@@ -249,6 +249,8 @@ positions, the corresponding bit in
 carrier axes, allowing reduction analysis to remain precise for other dense
 axes. A set bit is conservative for symbolic extents. Later lowering must not
 expose potentially unreachable positions as logical or reduction elements.
+Singleton logical axes contribute no footprint width and therefore cannot
+create a carrier hole regardless of their matrix coefficient.
 
 `DomainDecomposition` records each logical output axis's constant contribution
 to each carrier axis. It contains structural lineage only—no batch, channel,

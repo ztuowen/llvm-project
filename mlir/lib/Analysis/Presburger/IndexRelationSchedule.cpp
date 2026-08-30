@@ -908,22 +908,37 @@ static bool isDenseOneDimensionalImage(ArrayRef<int64_t> coefficients,
                                        ArrayRef<DenseAxisBounds> bounds) {
   if (coefficients.size() != bounds.size())
     return false;
-  unsigned nonzeroAxes = llvm::count_if(
-      coefficients, [](int64_t coefficient) { return coefficient != 0; });
-  // A unit-stride image of one nonempty logical axis is dense for every
-  // runtime extent, so no symbolic extent comparison is needed.
-  if (nonzeroAxes == 1 && llvm::is_contained(coefficients, 1))
-    return true;
-
   SmallVector<std::pair<int64_t, int64_t>, 4> axes;
+  unsigned activeAxes = 0;
+  int64_t soleCoefficient = 0;
+  bool hasDynamicExtent = false;
   for (auto [coefficient, bound] : llvm::zip(coefficients, bounds)) {
     if (coefficient == 0)
       continue;
     int64_t extent, lower;
-    if (!staticExtent(bound, extent, lower))
-      return false;
+    if (!staticExtent(bound, extent, lower)) {
+      hasDynamicExtent = true;
+      ++activeAxes;
+      soleCoefficient = coefficient;
+      continue;
+    }
+    // A singleton coordinate is always zero after output normalization and
+    // contributes neither footprint width nor gaps, regardless of its weight.
+    if (extent == 1)
+      continue;
+    ++activeAxes;
+    soleCoefficient = coefficient;
     axes.emplace_back(coefficient, extent);
   }
+  if (activeAxes == 0)
+    return true;
+  // A unit-stride image of one nonempty logical axis is dense for every
+  // runtime extent, so no symbolic extent comparison is needed.
+  if (activeAxes == 1 && soleCoefficient == 1)
+    return true;
+  if (hasDynamicExtent)
+    return false;
+
   llvm::sort(axes);
   DynamicAPInt reachable(0);
   for (auto [coefficient, extent] : axes) {

@@ -158,8 +158,11 @@ struct ScheduleCost {
 struct ReductionAxisImpact {
   /// Contributions made by the neighboring operation's reduction axes.
   llvm::SmallVector<AxisLineage, 8> contributions;
-  /// Input axes for which every contributing logical output axis is reduced.
-  llvm::SmallVector<unsigned, 4> fullyReducedSourceAxes;
+  /// Local carrier axes with at least one reduction-axis contribution and no
+  /// contribution from a non-reduction logical output axis. This is a
+  /// structural, per-tile property. It does not imply dense or complete
+  /// coverage of the carrier axis, nor disjointness between tile iterations.
+  llvm::SmallVector<unsigned, 4> reductionOnlyCarrierAxes;
 };
 
 struct TransformationSchedule {
@@ -228,9 +231,9 @@ bool verifyIndexRelationSchedule(const TransformationSchedule &schedule);
 /// recognize a contraction or attach semantic roles. The axes are expressed
 /// on `decomposedOutputShape`, so a caller that selected an output basis can
 /// supply the neighboring operation's already-decomposed reduction axes.
-/// A source reshape can be mapped only when fully reduced carrier axes form a
-/// row-major suffix aligned to source-axis boundaries; otherwise std::nullopt
-/// is returned.
+/// The result describes structural dependence within one tile. It does not
+/// prove coverage, overlap, or the need to combine partial reductions across
+/// tile iterations; those require a separate analysis over tile variables.
 std::optional<ReductionAxisImpact>
 analyzeReductionAxisImpact(const TransformationSchedule &schedule,
                            llvm::ArrayRef<unsigned> reductionOutputAxes);

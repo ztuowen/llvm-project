@@ -135,7 +135,7 @@ TEST(IndexRelationScheduleTest, SynthesizesStaticReshape) {
 
   auto impact = analyzeReductionAxisImpact(*result.schedule, {0});
   ASSERT_TRUE(impact);
-  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+  EXPECT_EQ(impact->reductionOnlyCarrierAxes, SmallVector<unsigned>({0}));
 }
 
 TEST(IndexRelationScheduleTest, FactorsLogicalBasisBeforeTranspose) {
@@ -168,7 +168,8 @@ TEST(IndexRelationScheduleTest, FactorsLogicalBasisBeforeTranspose) {
 
   auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
   ASSERT_TRUE(impact);
-  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+  EXPECT_EQ(impact->reductionOnlyCarrierAxes,
+            SmallVector<unsigned>({0, 1}));
 }
 
 TEST(IndexRelationScheduleTest, EliminatesRedundantSourceBasis) {
@@ -227,7 +228,7 @@ TEST(IndexRelationScheduleTest, SynthesizesFullBasisSandwich) {
 
   auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
   ASSERT_TRUE(impact);
-  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+  EXPECT_EQ(impact->reductionOnlyCarrierAxes, SmallVector<unsigned>({0}));
 }
 
 TEST(IndexRelationScheduleTest, StaticReshapeIgnoresConstraintScaling) {
@@ -274,9 +275,34 @@ TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
   EXPECT_EQ(result.schedule->proofStages.size(), 5u);
 
-  // The window covers only half of the flattened [2, 4] source. It is not
-  // sound to claim that either physical source axis is fully reduced.
-  EXPECT_FALSE(analyzeReductionAxisImpact(*result.schedule, {0, 1}));
+  // Reduction impact is structural and per-tile. It remains available even
+  // though this window covers only half of the flattened physical source.
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  ASSERT_TRUE(impact);
+  EXPECT_EQ(impact->contributions.size(), 2u);
+  EXPECT_EQ(impact->reductionOnlyCarrierAxes, SmallVector<unsigned>({0}));
+}
+
+TEST(IndexRelationScheduleTest, ReductionImpactPreservesMixedStridedPartial) {
+  // Each t visits a strided i contribution mixed with the retained j axis:
+  //   x = 4*t + 2*i + j.
+  // Reducing i produces per-tile partials, but carrier axis x is not a
+  // reduction-only axis because j also contributes to it.
+  PresburgerRelation access =
+      relation("(t, x, i, j) : (t >= 0, 2 - t >= 0, x >= 0, 15 - x >= 0, "
+               "i >= 0, 1 - i >= 0, j >= 0, 1 - j >= 0, "
+               "x - 4 * t - 2 * i - j == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0});
+  ASSERT_TRUE(impact);
+  ASSERT_EQ(impact->contributions.size(), 1u);
+  EXPECT_EQ(impact->contributions[0].outputAxis, 0u);
+  EXPECT_EQ(impact->contributions[0].carrierAxis, 0u);
+  EXPECT_EQ(impact->contributions[0].coefficient, 2);
+  EXPECT_TRUE(impact->reductionOnlyCarrierAxes.empty());
 }
 
 TEST(IndexRelationScheduleTest, FlattenedWindowUsesCanonicalEqualityLattice) {

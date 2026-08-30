@@ -244,12 +244,17 @@ used by the affine center. A neighboring operation supplies reduction axes on
 that decomposed output domain to `analyzeReductionAxisImpact`.
 
 Without a source basis transition, the helper reports contributions and
-carrier axes whose contributors are all reduced. Across a pure row-major
-reshape it accepts only a reduction suffix aligned to source-axis boundaries.
-Across a window followed by a source reshape, the local carrier must cover the
-entire result basis and the fully reduced carrier axes must form an aligned
-suffix. A partial or holed flattened window cannot establish that a physical
-source axis is fully reduced and returns `std::nullopt`.
+carrier axes whose logical contributors are all reduced. The same result is
+reported in carrier coordinates when a source basis transition exists; the
+helper does not reinterpret a partial reduction as complete coverage of an
+axis in the physical source basis.
+
+This is a structural, per-tile result. Strided or holed accesses still report
+their reduction contributions. A carrier axis shared by a reduction axis and a
+non-reduction axis appears in `contributions` but not in
+`reductionOnlyCarrierAxes`. Whether consecutive tile iterations cover disjoint
+or overlapping source elements, and whether their partial reductions must be
+combined, is a separate Presburger analysis over the tile variables.
 
 ## Cost and search guarantees
 

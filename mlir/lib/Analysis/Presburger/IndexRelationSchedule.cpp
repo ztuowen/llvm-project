@@ -2446,44 +2446,26 @@ presburger::analyzeReductionAxisImpact(const TransformationSchedule &schedule,
   }
 
   ReductionAxisImpact result;
-  // Canonical pure reshape schedules have no affine-center lineage: their
-  // decomposed output is the result basis itself.
+  unsigned carrierRank = schedule.localInputCarrier.shape.axes.size();
+
+  // Canonical pure reshape schedules have no explicit affine-center lineage:
+  // their decomposed output is the carrier basis itself. Materialize the
+  // implicit identity lineage so the result remains about carrier coordinates,
+  // not the physical source basis on the other side of the reshape.
   if (schedule.basisTransition && schedule.decomposition.axes.empty() &&
       !schedule.window) {
     const BasisTransitionStep &basis = *schedule.basisTransition;
-    if (basis.resultExtents.size() != outputRank)
+    if (basis.resultExtents.size() != outputRank || carrierRank != outputRank)
       return std::nullopt;
-    unsigned firstReduction = outputRank;
     for (int axis = isReduction.find_first(); axis >= 0;
-         axis = isReduction.find_next(axis))
-      firstReduction = std::min(firstReduction, static_cast<unsigned>(axis));
-    if (firstReduction == outputRank)
-      return result;
-    for (unsigned axis = firstReduction; axis < outputRank; ++axis)
-      if (!isReduction.test(axis))
-        return std::nullopt;
-    int64_t reductionVolume = 1;
-    for (unsigned axis = firstReduction; axis < outputRank; ++axis)
-      if (!checkedMul(reductionVolume, basis.resultExtents[axis],
-                      reductionVolume))
-        return std::nullopt;
-    int64_t sourceSuffixVolume = 1;
-    for (unsigned axis = basis.sourceExtents.size(); axis-- > 0;) {
-      if (!checkedMul(sourceSuffixVolume, basis.sourceExtents[axis],
-                      sourceSuffixVolume) ||
-          sourceSuffixVolume > reductionVolume)
-        return std::nullopt;
-      result.fullyReducedSourceAxes.push_back(axis);
-      if (sourceSuffixVolume == reductionVolume) {
-        std::reverse(result.fullyReducedSourceAxes.begin(),
-                     result.fullyReducedSourceAxes.end());
-        return result;
-      }
+         axis = isReduction.find_next(axis)) {
+      result.contributions.push_back(
+          {static_cast<unsigned>(axis), static_cast<unsigned>(axis), 1});
+      result.reductionOnlyCarrierAxes.push_back(axis);
     }
-    return std::nullopt;
+    return result;
   }
 
-  unsigned carrierRank = schedule.localInputCarrier.shape.axes.size();
   llvm::SmallBitVector touchedCarrier(carrierRank);
   llvm::SmallBitVector hasNonReductionContribution(carrierRank);
   for (const AxisLineage &lineage : schedule.decomposition.axes) {
@@ -2496,60 +2478,9 @@ presburger::analyzeReductionAxisImpact(const TransformationSchedule &schedule,
       hasNonReductionContribution.set(lineage.carrierAxis);
     }
   }
-  llvm::SmallBitVector fullyReducedCarrier(carrierRank);
   for (int axis = touchedCarrier.find_first(); axis >= 0;
        axis = touchedCarrier.find_next(axis))
     if (!hasNonReductionContribution.test(axis))
-      fullyReducedCarrier.set(axis);
-
-  if (!schedule.basisTransition) {
-    for (int axis = fullyReducedCarrier.find_first(); axis >= 0;
-         axis = fullyReducedCarrier.find_next(axis))
-      result.fullyReducedSourceAxes.push_back(axis);
-    return result;
-  }
-
-  const BasisTransitionStep &basis = *schedule.basisTransition;
-  if (basis.resultExtents.size() != carrierRank)
-    return std::nullopt;
-  // A partial window in a basis coordinate cannot establish that the whole
-  // basis axis was reduced. Require the local carrier to cover each candidate
-  // basis axis exactly before mapping it through the reshape.
-  for (unsigned axis = 0; axis < carrierRank; ++axis) {
-    int64_t extent, lower;
-    if (!staticExtent(schedule.localInputCarrier.shape.axes[axis], extent,
-                      lower) ||
-        lower != 0 || extent != basis.resultExtents[axis])
-      return std::nullopt;
-  }
-
-  unsigned firstReduction = carrierRank;
-  for (int axis = fullyReducedCarrier.find_first(); axis >= 0;
-       axis = fullyReducedCarrier.find_next(axis))
-    firstReduction = std::min(firstReduction, static_cast<unsigned>(axis));
-  if (firstReduction == carrierRank)
-    return result;
-  for (unsigned axis = firstReduction; axis < carrierRank; ++axis)
-    if (!fullyReducedCarrier.test(axis))
-      return std::nullopt;
-
-  int64_t reductionVolume = 1;
-  for (unsigned axis = firstReduction; axis < carrierRank; ++axis)
-    if (!checkedMul(reductionVolume, basis.resultExtents[axis],
-                    reductionVolume))
-      return std::nullopt;
-  int64_t sourceSuffixVolume = 1;
-  for (unsigned axis = basis.sourceExtents.size(); axis-- > 0;) {
-    if (!checkedMul(sourceSuffixVolume, basis.sourceExtents[axis],
-                    sourceSuffixVolume) ||
-        sourceSuffixVolume > reductionVolume)
-      return std::nullopt;
-    result.fullyReducedSourceAxes.push_back(axis);
-    if (sourceSuffixVolume == reductionVolume) {
-      std::reverse(result.fullyReducedSourceAxes.begin(),
-                   result.fullyReducedSourceAxes.end());
-      return result;
-    }
-  }
-  return std::nullopt;
+      result.reductionOnlyCarrierAxes.push_back(axis);
+  return result;
 }

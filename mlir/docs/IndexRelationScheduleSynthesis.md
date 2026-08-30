@@ -171,9 +171,12 @@ Output normalization introduces zero-based `q`:
 q = output - lower(tile, symbols)
 ```
 
-Constant parts of `lower` and `origin` are folded into `CropStep`. For each
-tile/symbol coefficient vector `b` in the remaining physical origin, temporal
-factorization solves:
+Constant parts of `lower` and `origin` are initially folded into `CropStep`.
+When a temporal slice already exists and the complete crop vector belongs to
+the integer image of `M`, that vector is instead absorbed into the existing
+slice to eliminate the crop operation. A standalone crop is never replaced by
+a new temporal slice. For each tile/symbol coefficient vector `b` in the
+remaining physical origin, temporal factorization solves:
 
 ```text
 M * delta = b

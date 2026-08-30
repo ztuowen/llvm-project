@@ -1039,6 +1039,35 @@ solveIntegerSystem(ArrayRef<SmallVector<int64_t, 4>> matrix,
   return solution;
 }
 
+/// Eliminate a separate crop when its complete constant offset can be moved
+/// through the window matrix into a temporal slice that already exists. This
+/// never introduces a temporal operation merely to replace a crop operation.
+static void absorbCropIntoExistingTemporalSlice(
+    ArrayRef<SmallVector<int64_t, 4>> matrix,
+    MutableArrayRef<ScheduleAffineExpr> temporalOrigins,
+    MutableArrayRef<int64_t> cropOffsets) {
+  bool hasTemporalSlice =
+      llvm::any_of(temporalOrigins, [](const ScheduleAffineExpr &origin) {
+        return !origin.isConstant() || origin.constant != 0;
+      });
+  if (!hasTemporalSlice ||
+      llvm::all_of(cropOffsets, [](int64_t offset) { return offset == 0; }))
+    return;
+
+  std::optional<SmallVector<int64_t, 4>> delta =
+      solveIntegerSystem(matrix, cropOffsets);
+  if (!delta || delta->size() != temporalOrigins.size())
+    return;
+  SmallVector<ScheduleAffineExpr, 4> adjusted(temporalOrigins);
+  for (unsigned output = 0; output < adjusted.size(); ++output)
+    if (!checkedAdd(adjusted[output].constant, (*delta)[output],
+                    adjusted[output].constant) ||
+        adjusted[output].constant == std::numeric_limits<int64_t>::min())
+      return;
+  llvm::copy(adjusted, temporalOrigins.begin());
+  llvm::fill(cropOffsets, 0);
+}
+
 static PresburgerRelation
 buildNormalizeOutputStage(const PresburgerRelation &normalized,
                           ArrayRef<DenseAxisBounds> bounds, unsigned numTiles) {
@@ -1724,6 +1753,7 @@ static std::optional<TransformationSchedule> tryDirectAffine(
     if (crop.offsets[input] == std::numeric_limits<int64_t>::min())
       return std::nullopt;
   }
+  absorbCropIntoExistingTemporalSlice(matrix, temporalOrigins, crop.offsets);
 
   SmallVector<unsigned, 4> groupedAxes;
   for (unsigned input = 0; input < numInputs; ++input)
@@ -2295,6 +2325,10 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   }
   if (cropOffset == std::numeric_limits<int64_t>::min())
     return std::nullopt;
+  SmallVector<int64_t, 1> cropOffsets{cropOffset};
+  absorbCropIntoExistingTemporalSlice(windowMatrix, temporalOrigins,
+                                      cropOffsets);
+  cropOffset = cropOffsets.front();
 
   PresburgerRelation normalizeStage =
       buildNormalizeOutputStage(normalized, outputBounds, numTiles);

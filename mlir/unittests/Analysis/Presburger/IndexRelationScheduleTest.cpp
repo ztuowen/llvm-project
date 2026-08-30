@@ -41,14 +41,15 @@ TEST(IndexRelationScheduleTest, SynthesizesWindowCropAndTemporalSlice) {
   ASSERT_TRUE(result.schedule);
   const TransformationSchedule &schedule = *result.schedule;
   EXPECT_TRUE(verifyIndexRelationSchedule(schedule));
-  ASSERT_TRUE(schedule.crop);
-  EXPECT_EQ(schedule.crop->offsets, SmallVector<int64_t>({5}));
+  EXPECT_FALSE(schedule.crop);
   ASSERT_TRUE(schedule.temporalSlice);
   ASSERT_EQ(schedule.temporalSlice->origins.size(), 2u);
   EXPECT_EQ(schedule.temporalSlice->origins[0].coefficients,
             SmallVector<int64_t>({4}));
   EXPECT_EQ(schedule.temporalSlice->origins[1].coefficients,
             SmallVector<int64_t>({0}));
+  EXPECT_EQ(schedule.temporalSlice->origins[0].constant, 0);
+  EXPECT_EQ(schedule.temporalSlice->origins[1].constant, 5);
   ASSERT_TRUE(schedule.window);
   EXPECT_EQ(schedule.window->outputToInput[0], SmallVector<int64_t>({2, 1}));
   ASSERT_EQ(schedule.localInputCarrier.shape.axes.size(), 1u);
@@ -57,6 +58,25 @@ TEST(IndexRelationScheduleTest, SynthesizesWindowCropAndTemporalSlice) {
   EXPECT_FALSE(
       schedule.localInputCarrier.axesMayContainUnobservedElements.any());
   EXPECT_EQ(schedule.proofStages.size(), 4u);
+  EXPECT_EQ(schedule.cost.getOperationCount(), 2u);
+}
+
+TEST(IndexRelationScheduleTest, KeepsNonintegralConstantCrop) {
+  // The temporal origin 2*t factors through the stride-2 window, but the
+  // constant offset 1 does not.
+  PresburgerRelation access =
+      relation("(t, i, p) : (t >= 0, 1 - t >= 0, i >= 0, 5 - i >= 0, "
+               "p >= 0, 1 - p >= 0, i - 2 * t - 2 * p - 1 == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->temporalSlice);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[0].coefficients,
+            SmallVector<int64_t>({1}));
+  ASSERT_TRUE(result.schedule->crop);
+  EXPECT_EQ(result.schedule->crop->offsets, SmallVector<int64_t>({1}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
 TEST(IndexRelationScheduleTest, FoldsConstantLogicalLowerBoundIntoCrop) {
@@ -343,11 +363,14 @@ TEST(IndexRelationScheduleTest, NormalizesArbitraryPrecisionEquality) {
 }
 
 TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
-  // Flatten [2, 4] outside the tile, then access z = 2t + 2p + k.
+  // Flatten [2, 4] outside the tile, then access z = 2t + 2p + k + 1.
+  // The constant is absorbed into the temporal slice rather than emitted as a
+  // separate crop.
   PresburgerRelation access =
       relation("(t, i, j, p, k) : (t >= 0, 1 - t >= 0, i >= 0, 1 - i >= 0, "
                "j >= 0, 3 - j >= 0, p >= 0, 1 - p >= 0, "
-               "k >= 0, 1 - k >= 0, 4 * i + j - 2 * t - 2 * p - k == 0)",
+               "k >= 0, 1 - k >= 0, "
+               "4 * i + j - 2 * t - 2 * p - k - 1 == 0)",
                3);
 
   ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
@@ -365,6 +388,9 @@ TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
             SmallVector<int64_t>({1}));
   EXPECT_EQ(result.schedule->temporalSlice->origins[1].coefficients,
             SmallVector<int64_t>({0}));
+  EXPECT_EQ(result.schedule->temporalSlice->origins[0].constant, 0);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[1].constant, 1);
+  EXPECT_FALSE(result.schedule->crop);
   ASSERT_TRUE(result.schedule->window);
   EXPECT_EQ(result.schedule->window->outputToInput[0],
             SmallVector<int64_t>({2, 1}));

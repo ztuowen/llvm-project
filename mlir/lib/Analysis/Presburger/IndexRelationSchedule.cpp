@@ -35,11 +35,16 @@ struct SynthesisState {
   bool sawImplicitPadding = false;
   bool searchWasInconclusive = false;
 
+  bool hasCandidateBudget() {
+    if (candidates < options.maxSpatialCandidates)
+      return true;
+    budgetStatus = ScheduleSynthesisStatus::SearchBudgetExceeded;
+    return false;
+  }
+
   bool beginCandidate() {
-    if (candidates >= options.maxSpatialCandidates) {
-      budgetStatus = ScheduleSynthesisStatus::SearchBudgetExceeded;
+    if (!hasCandidateBudget())
       return false;
-    }
     ++candidates;
     return true;
   }
@@ -1494,8 +1499,9 @@ buildBlockedRowMajorBasis(const BlockedBasisCandidate &result,
 static std::optional<TransformationSchedule> tryDirectAffine(
     const PresburgerRelation &normalized, unsigned numTiles,
     SynthesisState &state, bool domainAlreadyProvenDense = false,
-    std::optional<KnownStaticCenterBounds> knownBounds = std::nullopt) {
-  if (!state.beginCandidate())
+    std::optional<KnownStaticCenterBounds> knownBounds = std::nullopt,
+    bool candidateAlreadyBegun = false) {
+  if (!candidateAlreadyBegun && !state.beginCandidate())
     return std::nullopt;
   IntegerRelation relation =
       canonicalizeConstraintRows(normalized.getDisjunct(0));
@@ -2344,6 +2350,18 @@ static bool isBetterSchedule(const TransformationSchedule &lhs,
   return key(lhs) < key(rhs);
 }
 
+static bool shapeDependsOnTiles(const DenseShape &shape, unsigned numTiles) {
+  auto expressionDependsOnTiles = [numTiles](const ScheduleAffineExpr &expr) {
+    return llvm::any_of(
+        ArrayRef<int64_t>(expr.coefficients).take_front(numTiles),
+        [](int64_t coefficient) { return coefficient != 0; });
+  };
+  return llvm::any_of(shape.axes, [&](const DenseAxisBounds &axis) {
+    return expressionDependsOnTiles(axis.lowerInclusive) ||
+           expressionDependsOnTiles(axis.upperExclusive);
+  });
+}
+
 /// Exhaust the v1 basis sandwich:
 ///
 ///   normalized output -> optional row-major basis -> affine center
@@ -2417,6 +2435,25 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
   const BlockedBasisCandidate &originalInputBasis = inputBases->shapes.front();
   for (const BlockedBasisCandidate &outputBasis : outputBases->shapes) {
     bool outputIdentity = outputBasis.identity;
+    bool outputBasisAllowed =
+        outputIdentity || (!shapeDependsOnTiles(outputShape, numTiles) &&
+                           !shapeDependsOnTiles(outputBasis.shape, numTiles));
+    bool hasAdmissiblePair =
+        outputBasisAllowed &&
+        llvm::any_of(
+            inputBases->shapes, [&](const BlockedBasisCandidate &inputBasis) {
+              if (outputIdentity && inputBasis.identity)
+                return false;
+              return inputBasis.identity ||
+                     (!shapeDependsOnTiles(inputShape, numTiles) &&
+                      !shapeDependsOnTiles(inputBasis.shape, numTiles));
+            });
+    if (!hasAdmissiblePair)
+      continue;
+    // Avoid constructing the shared output-side relation when no basis-pair
+    // candidate can be examined.
+    if (!state.hasCandidateBudget())
+      return best;
     std::optional<PresburgerRelation> logicalBasis =
         buildBlockedRowMajorBasis(originalOutputBasis, outputBasis,
                                   outputBasis.shape.axes, numTiles, numSymbols);
@@ -2433,6 +2470,20 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
       // The direct recognizer already covers the identity/identity pair.
       if (outputIdentity && inputIdentity)
         continue;
+      // Basis transitions are outside the tile loop. Tile-ragged shapes may
+      // pass through an identity side of the center, but cannot appear in a
+      // materialized output- or source-basis descriptor.
+      if ((!outputIdentity &&
+           (shapeDependsOnTiles(outputShape, numTiles) ||
+            shapeDependsOnTiles(outputBasis.shape, numTiles))) ||
+          (!inputIdentity && (shapeDependsOnTiles(inputShape, numTiles) ||
+                              shapeDependsOnTiles(inputBasis.shape, numTiles))))
+        continue;
+      // A basis pair is the expensive spatial candidate: charge it before
+      // building, composing, or simplifying its center relation. A subsequent
+      // permutation fallback enumerates and charges its own hypotheses.
+      if (!state.beginCandidate())
+        return best;
 
       std::optional<PresburgerRelation> sourceBasis;
       PresburgerRelation center = basisToPhysical;
@@ -2480,7 +2531,8 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
             staticOutputExtents, staticInputExtents, staticInputLowers});
       std::optional<TransformationSchedule> affine =
           tryDirectAffine(center, numTiles, state,
-                          /*domainAlreadyProvenDense=*/true, centerBounds);
+                          /*domainAlreadyProvenDense=*/true, centerBounds,
+                          /*candidateAlreadyBegun=*/true);
       if (!affine && state.budgetStatus == ScheduleSynthesisStatus::Success)
         affine = tryPurePermutation(center, numTiles, state, centerBounds);
       if (!affine) {

@@ -527,6 +527,24 @@ TEST(IndexRelationScheduleTest, PreservesTileDependentRaggedShape) {
             SmallVector<int64_t>({1}));
 }
 
+TEST(IndexRelationScheduleTest, DoesNotHoistTileDependentBasis) {
+  // The static [2, 3] block is explicitly decomposed, but refactoring it to
+  // [6] would create a basis transition whose neighboring b axis has the
+  // tile-dependent extent 3-t. Such a reshape cannot be hoisted outside t.
+  PresburgerRelation access =
+      relation("(t, b, i, j, ob, k) : (t >= 0, 2 - t >= 0, b >= 0, "
+               "2 - t - b >= 0, i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "ob >= 0, 2 - t - ob >= 0, k >= 0, 5 - k >= 0, "
+               "b - ob == 0, 3 * i + j - k == 0)",
+               4);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 1, options);
+  EXPECT_FALSE(result);
+}
+
 TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {
   PresburgerRelation access =
       relation("(i, p, k) : (i >= 0, 6 - i >= 0, p >= 0, 1 - p >= 0, "

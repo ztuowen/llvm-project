@@ -79,7 +79,9 @@ a symbolic radix and an index remain non-Presburger and are not inferred.
 
 The relation must have one disjunct. Loop-variable- or symbol-driven bounds may
 be dynamic and ragged, but each synthesized extent must be one non-piecewise
-affine expression.
+affine expression. A direct affine schedule may retain tile-variable-dependent
+extents. A basis transition is hoisted outside the tile loop, so it may carry
+symbol-dependent dynamic axes but cannot depend on tile variables.
 
 ## Presburger normalization
 
@@ -217,6 +219,9 @@ Dynamic affine axes are atomic barriers. The bounded basis search may carry
 them identically while independently refactoring contiguous static blocks, for
 example `[N, 6] <-> [N, 2, 3]`. With multiple dynamic axes, `[M, 6, N, 7]` has
 two independent static blocks; factorization never crosses `M` or `N`.
+Here `M` and `N` are symbols invariant across tile iterations. If an atomic
+axis extent depends on a tile variable, the entire basis transition would be
+tile-dependent and is therefore rejected rather than hoisted.
 
 Constant radices embedded inside a dynamic extent must be exposed by a
 preprocessing pass. An extent written as `6*N` is not split by this
@@ -299,13 +304,16 @@ search may still return a sound best candidate, but it does not set
 `provenOptimalWithinBudget`; without any candidate it returns `NoCandidateFound`
 rather than claiming `NotRepresentableWithinGrammar`.
 
-Budgets count deterministic affine-center candidates and exact-proof attempts;
-factorization generation is also memory-capped from the spatial-candidate
-budget. If a sound schedule was found before a budget was exhausted, it may be
-returned with `provenOptimalWithinBudget == false` and a truncation diagnostic.
-Without a sound schedule, budget exhaustion has its dedicated status.
-Heuristic failure returns `NoCandidateFound`; exhaustive complete-bounded
-failure returns `NotRepresentableWithinGrammar`.
+The spatial budget counts top-level recognizer hypotheses, output/source basis
+pairs, and individual permutation fallback hypotheses. A basis pair consumes
+its unit before its center relation is built, composed, or simplified.
+Factorization generation is also memory-capped from the spatial-candidate
+budget. The proof budget separately counts exact-equivalence attempts. If a
+sound schedule was found before a budget was exhausted, it may be returned
+with `provenOptimalWithinBudget == false` and a truncation diagnostic. Without
+a sound schedule, budget exhaustion has its dedicated status. Heuristic
+failure returns `NoCandidateFound`; exhaustive complete-bounded failure returns
+`NotRepresentableWithinGrammar`.
 
 ## Synthesis outline
 
@@ -366,6 +374,7 @@ equalities. It does not trust cached `reconstructedAccess` alone.
 The routine aborts cleanly for piecewise relations, non-box logical domains,
 non-affine extrema, missing physical bounds, implicit padding, broadcasts,
 negative/reversing window coefficients, nonintegral temporal factorization,
-dynamic inferred reshapes, unsupported coefficient magnitudes, and maps outside
-the bounded basis-sandwich grammar. Dense carrier holes are the one supported
-overapproximation, and they never weaken exact logical relation equality.
+dynamic inferred reshapes, tile-dependent basis transitions, unsupported
+coefficient magnitudes, and maps outside the bounded basis-sandwich grammar.
+Dense carrier holes are the one supported overapproximation, and they never
+weaken exact logical relation equality.

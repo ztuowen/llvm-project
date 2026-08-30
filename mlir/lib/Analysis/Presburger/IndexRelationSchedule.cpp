@@ -2747,7 +2747,7 @@ presburger::stringifyScheduleSynthesisStatus(ScheduleSynthesisStatus status) {
   case ScheduleSynthesisStatus::UnsupportedLocalDivision:
     return "unresolved local division is unsupported";
   case ScheduleSynthesisStatus::UnsupportedDynamicRadix:
-    return "dynamic radix decomposition needs a usable witness";
+    return "dynamic radix decomposition must be exposed in the relation";
   case ScheduleSynthesisStatus::UnsupportedTileDependentBasis:
     return "a basis transition cannot depend on tile variables";
   case ScheduleSynthesisStatus::UnsupportedImplicitPadding:

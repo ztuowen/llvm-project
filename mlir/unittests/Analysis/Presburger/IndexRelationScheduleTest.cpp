@@ -562,6 +562,8 @@ TEST(IndexRelationScheduleTest, DoesNotInferRadixInsideDynamicExtent) {
   ScheduleSynthesisResult result =
       synthesizeIndexRelationSchedule(access, 0, options);
   EXPECT_FALSE(result);
+  EXPECT_EQ(result.status, ScheduleSynthesisStatus::UnsupportedDynamicRadix);
+  EXPECT_NE(result.diagnostic.find("relation"), std::string::npos);
 }
 
 TEST(IndexRelationScheduleTest, PreservesTileDependentRaggedShape) {

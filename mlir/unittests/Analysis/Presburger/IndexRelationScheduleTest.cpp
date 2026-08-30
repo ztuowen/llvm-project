@@ -1,0 +1,271 @@
+//===- IndexRelationScheduleTest.cpp --------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "mlir/Analysis/Presburger/IndexRelationSchedule.h"
+#include "Parser.h"
+#include <gtest/gtest.h>
+
+using namespace mlir;
+using namespace presburger;
+
+static PresburgerRelation relation(StringRef text, unsigned numDomain) {
+  return parsePresburgerRelationFromPresburgerSet({text}, numDomain);
+}
+
+TEST(IndexRelationScheduleTest, SynthesizesWindowCropAndTemporalSlice) {
+  // (t, i) -> (p, k), with i = 8t + 2p + k + 5.
+  PresburgerRelation access =
+      relation("(t, i, p, k) : (t >= 0, 3 - t >= 0, i >= 0, 99 - i >= 0, "
+               "p >= 0, 3 - p >= 0, k >= 0, 2 - k >= 0, "
+               "i - 8 * t - 2 * p - k - 5 == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule);
+  const TransformationSchedule &schedule = *result.schedule;
+  EXPECT_TRUE(verifyIndexRelationSchedule(schedule));
+  ASSERT_TRUE(schedule.crop);
+  EXPECT_EQ(schedule.crop->offsets, SmallVector<int64_t>({5}));
+  ASSERT_TRUE(schedule.temporalSlice);
+  ASSERT_EQ(schedule.temporalSlice->origins.size(), 2u);
+  EXPECT_EQ(schedule.temporalSlice->origins[0].coefficients,
+            SmallVector<int64_t>({4}));
+  EXPECT_EQ(schedule.temporalSlice->origins[1].coefficients,
+            SmallVector<int64_t>({0}));
+  ASSERT_TRUE(schedule.window);
+  EXPECT_EQ(schedule.window->outputToInput[0], SmallVector<int64_t>({2, 1}));
+  ASSERT_EQ(schedule.localInputCarrier.shape.axes.size(), 1u);
+  EXPECT_EQ(schedule.localInputCarrier.shape.axes[0].upperExclusive.constant,
+            9);
+  EXPECT_FALSE(schedule.localInputCarrier.mayContainUnobservedElements);
+  EXPECT_EQ(schedule.proofStages.size(), 4u);
+}
+
+TEST(IndexRelationScheduleTest, SynthesizesTranspose) {
+  PresburgerRelation access =
+      relation("(i, j, x, y) : (i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "x >= 0, 2 - x >= 0, y >= 0, 1 - y >= 0, "
+               "i - y == 0, j - x == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->transpose);
+  EXPECT_EQ(result.schedule->transpose->resultToSource,
+            SmallVector<unsigned>({1, 0}));
+  EXPECT_FALSE(result.schedule->window);
+  EXPECT_EQ(result.schedule->cost.getOperationCount(), 1u);
+}
+
+TEST(IndexRelationScheduleTest, WindowAbsorbsRedundantTranspose) {
+  PresburgerRelation access =
+      relation("(x, y, i, j) : (x >= 0, 4 - x >= 0, y >= 0, 1 - y >= 0, "
+               "i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "x - 2 * j == 0, y - i == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->window);
+  EXPECT_FALSE(result.schedule->transpose);
+  EXPECT_EQ(result.schedule->window->outputToInput[0],
+            SmallVector<int64_t>({0, 2}));
+  EXPECT_EQ(result.schedule->window->outputToInput[1],
+            SmallVector<int64_t>({1, 0}));
+  EXPECT_EQ(result.schedule->cost.getOperationCount(), 1u);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
+TEST(IndexRelationScheduleTest, SynthesizesStaticReshape) {
+  PresburgerRelation access =
+      relation("(i, j, o) : (i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+               "o >= 0, 5 - o >= 0, 3 * i + j - o == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 3}));
+  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
+            SmallVector<int64_t>({6}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0});
+  ASSERT_TRUE(impact);
+  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+}
+
+TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
+  // Flatten [2, 4] outside the tile, then access z = 2t + 2p + k.
+  PresburgerRelation access =
+      relation("(t, i, j, p, k) : (t >= 0, 1 - t >= 0, i >= 0, 1 - i >= 0, "
+               "j >= 0, 3 - j >= 0, p >= 0, 1 - p >= 0, "
+               "k >= 0, 1 - k >= 0, 4 * i + j - 2 * t - 2 * p - k == 0)",
+               3);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_EQ(result.schedule->basisTransition->sourceExtents,
+            SmallVector<int64_t>({2, 4}));
+  EXPECT_EQ(result.schedule->basisTransition->resultExtents,
+            SmallVector<int64_t>({8}));
+  ASSERT_TRUE(result.schedule->temporalSlice);
+  ASSERT_EQ(result.schedule->temporalSlice->origins.size(), 2u);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[0].coefficients,
+            SmallVector<int64_t>({1}));
+  EXPECT_EQ(result.schedule->temporalSlice->origins[1].coefficients,
+            SmallVector<int64_t>({0}));
+  ASSERT_TRUE(result.schedule->window);
+  EXPECT_EQ(result.schedule->window->outputToInput[0],
+            SmallVector<int64_t>({2, 1}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+  EXPECT_EQ(result.schedule->proofStages.size(), 5u);
+
+  auto impact = analyzeReductionAxisImpact(*result.schedule, {0, 1});
+  ASSERT_TRUE(impact);
+  EXPECT_EQ(impact->fullyReducedSourceAxes, SmallVector<unsigned>({0, 1}));
+}
+
+TEST(IndexRelationScheduleTest, PreservesDynamicAtomicShape) {
+  PresburgerRelation access =
+      relation("(i, o)[N] : (N - 1 >= 0, i >= 0, N - 1 - i >= 0, "
+               "o >= 0, N - 1 - o >= 0, i - o == 0)",
+               1);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  const ScheduleAffineExpr &extent =
+      result.schedule->localOutputShape.axes[0].upperExclusive;
+  EXPECT_EQ(extent.constant, 0);
+  EXPECT_EQ(extent.coefficients, SmallVector<int64_t>({1}));
+}
+
+TEST(IndexRelationScheduleTest, PreservesTileDependentRaggedShape) {
+  PresburgerRelation access =
+      relation("(t, i, o) : (t >= 0, 3 - t >= 0, o >= 0, 3 - t - o >= 0, "
+               "i >= 0, 3 - i >= 0, i - t - o == 0)",
+               2);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  const ScheduleAffineExpr &extent =
+      result.schedule->localOutputShape.axes[0].upperExclusive;
+  EXPECT_EQ(extent.constant, 4);
+  EXPECT_EQ(extent.coefficients, SmallVector<int64_t>({-1}));
+  ASSERT_TRUE(result.schedule->temporalSlice);
+  EXPECT_EQ(result.schedule->temporalSlice->origins[0].coefficients,
+            SmallVector<int64_t>({1}));
+}
+
+TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {
+  PresburgerRelation access =
+      relation("(i, p, k) : (i >= 0, 6 - i >= 0, p >= 0, 1 - p >= 0, "
+               "k >= 0, 1 - k >= 0, i - 4 * p - 2 * k == 0)",
+               1);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_TRUE(result.schedule->localInputCarrier.mayContainUnobservedElements);
+  EXPECT_EQ(
+      result.schedule->localInputCarrier.shape.axes[0].upperExclusive.constant,
+      7);
+}
+
+TEST(IndexRelationScheduleTest, RejectsNonDenseLogicalDomain) {
+  PresburgerRelation access =
+      relation("(i, x, y) : (i >= 0, 7 - i >= 0, x >= 0, 2 - x >= 0, "
+               "y >= 0, 2 - y >= 0, y - x >= 0, i - x - y == 0)",
+               1);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(result.status,
+            ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
+}
+
+TEST(IndexRelationScheduleTest, RejectsImplicitPadding) {
+  // o = 3 would require i = 3, outside the declared input.  The input bound
+  // makes the actual logical domain smaller than its requested dense box.
+  PresburgerRelation access = relation(
+      "(i, o) : (i >= 0, 2 - i >= 0, o >= 0, 3 - o >= 0, i - o == 0)", 1);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 0, options);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(result.status, ScheduleSynthesisStatus::UnsupportedImplicitPadding);
+}
+
+TEST(IndexRelationScheduleTest, RejectsPiecewiseAndReportsBudgets) {
+  PresburgerRelation piecewise = parsePresburgerRelationFromPresburgerSet(
+      {"(i, o) : (i == 0, o == 0)", "(i, o) : (i == 1, o == 1)"}, 1);
+  EXPECT_EQ(synthesizeIndexRelationSchedule(piecewise, 0).status,
+            ScheduleSynthesisStatus::UnsupportedPiecewiseRelation);
+
+  PresburgerRelation identity =
+      relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
+               "i - o == 0)",
+               1);
+  ScheduleSynthesisOptions noSearch;
+  noSearch.maxSpatialCandidates = 0;
+  EXPECT_EQ(synthesizeIndexRelationSchedule(identity, 0, noSearch).status,
+            ScheduleSynthesisStatus::SearchBudgetExceeded);
+
+  ScheduleSynthesisOptions noProof;
+  noProof.maxExactProofs = 0;
+  EXPECT_EQ(synthesizeIndexRelationSchedule(identity, 0, noProof).status,
+            ScheduleSynthesisStatus::ProofBudgetExceeded);
+}
+
+TEST(IndexRelationScheduleTest, CanonicalizesEqualityLatticeWithHNF) {
+  PresburgerRelation access =
+      relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
+               "2 * i - 2 * o == 0)",
+               1);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+  EXPECT_FALSE(result.schedule->basisTransition);
+  EXPECT_FALSE(result.schedule->window);
+}
+
+TEST(IndexRelationScheduleTest, RejectsNonIntegralTemporalFactorization) {
+  // i = t + 2*p cannot move t into an integer slice of logical p. The SNF
+  // image test rejects it instead of silently rounding a slice origin.
+  PresburgerRelation access =
+      relation("(t, i, p) : (t >= 0, 1 - t >= 0, i >= 0, 9 - i >= 0, "
+               "p >= 0, 3 - p >= 0, i - t - 2 * p == 0)",
+               2);
+  ScheduleSynthesisOptions options;
+  options.searchMode = ScheduleSearchMode::CompleteBounded;
+
+  ScheduleSynthesisResult result =
+      synthesizeIndexRelationSchedule(access, 1, options);
+  EXPECT_FALSE(result);
+  EXPECT_EQ(result.status,
+            ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
+}
+
+TEST(IndexRelationScheduleTest, NormalizesDivisionLocals) {
+  PresburgerRelation access =
+      relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
+               "i - o == 0, (i floordiv 2) >= 0)",
+               1);
+  ASSERT_GT(access.getDisjunct(0).getNumLocalVars(), 0u);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}

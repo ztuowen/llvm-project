@@ -94,14 +94,17 @@ The implementation uses these Presburger primitives as semantic machinery:
    normal form by computing column HNF on the transposed matrix. Access
    extraction is therefore independent of equality order, sign, scaling, and
    unimodular row combinations.
-3. Inequalities are integer-GCD tightened before explicit physical-bound
-   recognition, so harmless constraint scaling does not change a candidate.
+3. Inequalities are integer-GCD tightened before cheap syntactic candidate
+   discovery. A row-derived bound is only a proposal: endpoint attainment is
+   proved over the exact projected context, and loose proposals fall through
+   to semantic optimization.
 4. Smith normal form solves the integer system used to move tile/symbol
    origins through a window matrix. Divisibility and zero-row checks are the
    exact integer-lattice feasibility test.
 5. Symbolic integer lexicographic optimization derives semantic per-axis
-   minima and maxima. Identical affine optima split into several implementation
-   pieces are coalesced semantically.
+   minima and maxima for both logical and physical coordinates. Identical
+   affine optima split into several implementation pieces are coalesced
+   semantically.
 6. Static composed centers may interpolate an affine candidate from the origin
    and unit points, or enumerate extent-compatible permutations. These are
    discovery mechanisms only; they cannot accept a schedule without the final
@@ -109,6 +112,15 @@ The implementation uses these Presburger primitives as semantic machinery:
 7. `PresburgerRelation::compose` constructs the relation represented by the
    returned primitive stages.
 8. `PresburgerRelation::isEqual` is the final soundness boundary.
+
+Constraint rows are never an acceptance boundary. Equality extraction is
+canonicalized as an integer lattice; bound rows are semantically certified;
+and optimizer pieces are compared by proving their affine expressions equal
+on each piece domain. Consequently, adding or removing redundant constraints,
+rescaling rows, reordering rows, or calling `PresburgerRelation::simplify()`
+does not change the discovered shapes or accepted schedule for the supported
+grammar. Differential tests cover direct affine, loose implied bounds,
+transpose, holed carriers, and full basis-sandwich cases.
 
 Internal relation, volume, stride, and factorization arithmetic uses
 `DynamicAPInt`. Individual tensor extents and emitted operation attributes
@@ -139,10 +151,18 @@ and requires this Cartesian product to equal `D`. Triangles, coupled bounds,
 sparse lattices, and genuinely piecewise shapes are rejected even when their
 coordinate-wise bounding box is rectangular.
 
-Source feasibility may not silently shrink the caller-declared logical box.
-The implementation also forms the logical domain from constraints that do not
-mention physical inputs. If it differs from the actual projected domain,
-synthesis reports unsupported implicit padding.
+When individual bound constraints already propose all extrema, the
+synthesizer proves that every proposed endpoint is attained for every context
+point and avoids potentially expensive optimization over very large static
+extents. The proposal still does not establish density: either the constructed
+box participates in the final exact schedule equality, or a separate exact
+box-equality proof is required before accepting a basis-sandwich candidate.
+
+The projected domain is the only logical domain represented by this API.
+Whether a redundant constraint originally came from a caller-declared loop box
+or from source feasibility is not invariant under Presburger simplification.
+Detecting implicit padding therefore requires a separate declared-domain input
+and is deliberately not inferred from this relation-only interface.
 
 The zero-based local output extent is:
 
@@ -164,6 +184,25 @@ input = origin(tile, symbols) + M * output
 `M` is a constant nonnegative integer matrix. Every logical output axis must
 contribute to exactly one carrier/input axis in the current grammar; broadcasts
 and cross-input duplication are rejected.
+
+Physical coordinate bounds are obtained as semantic extrema after projecting
+away both logical outputs and tile variables while retaining symbols as
+context. This gives the global physical shape required by reshapes hoisted
+outside the tile loop; temporal tile dependence remains in `TemporalSlice`.
+The bounds need not occur as individual inequality rows. The physical
+projection may contain holes or coupled coordinates; these bounds are its
+coordinate-wise dense carrier box, while final relation equality preserves the
+exact points. Explicit physical bound rows receive the same
+endpoint-attainment proof and are ignored in favor of symbolic optimization
+when they are loose.
+
+Because this is a relation-only interface, a tile-dependent restriction on
+accessed physical indices is not treated as provenance for a tile-dependent
+allocation shape. The physical carrier is the symbol-parametric union over
+tiles and may contain unobserved points. Thus a source-side basis transition
+may be hoisted when that global carrier shape is tile-independent even though
+each tile touches a ragged subset. A logical basis transition is still rejected
+when its exact logical shape depends on tile variables.
 
 Output normalization introduces zero-based `q`:
 
@@ -350,8 +389,7 @@ enumerate bounded ordered output and source radix factorizations:
   retain the best candidate under the v1 lexicographic cost
 
 return the best proof-carrying schedule and whether bounded optimality was
-proved, or the precise validation, budget, padding, dynamic-radix, or grammar
-status
+proved, or the precise validation, budget, dynamic-radix, or grammar status
 ```
 
 ## Soundness obligations
@@ -364,13 +402,11 @@ A successful schedule satisfies:
    access.
 3. **Exact logical shape:** the projected logical domain equals its synthesized
    non-piecewise Cartesian box.
-4. **No implicit padding:** physical feasibility did not clip a larger declared
-   logical domain.
-5. **Integer temporal factorization:** every dynamic origin belongs to the
+4. **Integer temporal factorization:** every dynamic origin belongs to the
    integer image of the window matrix.
-6. **Carrier isolation:** carrier holes remain outside the exact logical access
+5. **Carrier isolation:** carrier holes remain outside the exact logical access
    relation.
-7. **Honest metadata:** reduction lineage is structural, contraction semantics
+6. **Honest metadata:** reduction lineage is structural, contraction semantics
    are never inferred, and optimality is claimed only within the finite
    recognizer grammar and available budgets.
 
@@ -382,9 +418,8 @@ calling Presburger composition or equality operations.
 ## Intentional rejection cases
 
 The routine aborts cleanly for piecewise relations, non-box logical domains,
-non-affine extrema, missing physical bounds, implicit padding, broadcasts,
-negative/reversing window coefficients, nonintegral temporal factorization,
-dynamic inferred reshapes, tile-dependent basis transitions, unsupported
-coefficient magnitudes, and maps outside the bounded basis-sandwich grammar.
-Dense carrier holes are the one supported overapproximation, and they never
-weaken exact logical relation equality.
+non-affine extrema, broadcasts, negative/reversing window coefficients,
+nonintegral temporal factorization, dynamic inferred reshapes, tile-dependent
+basis transitions, unsupported coefficient magnitudes, and maps outside the
+bounded basis-sandwich grammar. Dense carrier holes are the one supported
+overapproximation, and they never weaken exact logical relation equality.

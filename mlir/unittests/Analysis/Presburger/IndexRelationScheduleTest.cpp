@@ -583,24 +583,22 @@ TEST(IndexRelationScheduleTest, PreservesTileDependentRaggedShape) {
             SmallVector<int64_t>({1}));
 }
 
-TEST(IndexRelationScheduleTest, DoesNotHoistTileDependentBasis) {
-  // The static [2, 3] block is explicitly decomposed, but refactoring it to
-  // [6] would create a basis transition whose neighboring b axis has the
-  // tile-dependent extent 3-t. Such a reshape cannot be hoisted outside t.
+TEST(IndexRelationScheduleTest, HoistsOnlyTileIndependentPhysicalBasis) {
+  // The logical b/ob access is ragged, but the union of physical indices over
+  // all tiles has fixed shape [3, 2, 3]. The relation-only API may therefore
+  // reshape the trailing physical [2, 3] block outside the tile loop. It must
+  // not reshape the tile-dependent logical shape.
   PresburgerRelation access =
       relation("(t, b, i, j, ob, k) : (t >= 0, 2 - t >= 0, b >= 0, "
                "2 - t - b >= 0, i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
                "ob >= 0, 2 - t - ob >= 0, k >= 0, 5 - k >= 0, "
                "b - ob == 0, 3 * i + j - k == 0)",
                4);
-  ScheduleSynthesisOptions options;
-  options.searchMode = ScheduleSearchMode::CompleteBounded;
-
-  ScheduleSynthesisResult result =
-      synthesizeIndexRelationSchedule(access, 1, options);
-  EXPECT_FALSE(result);
-  EXPECT_EQ(result.status,
-            ScheduleSynthesisStatus::UnsupportedTileDependentBasis);
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 1);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_FALSE(result.schedule->outputBasisTransition);
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
 TEST(IndexRelationScheduleTest, DenseCarrierCanContainInternalHoles) {
@@ -660,30 +658,27 @@ TEST(IndexRelationScheduleTest, RejectsNonDenseLogicalDomain) {
             ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
 }
 
-TEST(IndexRelationScheduleTest, RejectsImplicitPadding) {
-  // o = 3 would require i = 3, outside the declared input.  The input bound
-  // makes the actual logical domain smaller than its requested dense box.
+TEST(IndexRelationScheduleTest, UsesExactProjectedLogicalDomain) {
+  // A relation alone does not preserve which redundant constraints came from
+  // a caller-declared iteration box. The exact semantic domain is o in [0, 3).
   PresburgerRelation access = relation(
       "(i, o) : (i >= 0, 2 - i >= 0, o >= 0, 3 - o >= 0, i - o == 0)", 1);
-  ScheduleSynthesisOptions options;
-  options.searchMode = ScheduleSearchMode::CompleteBounded;
-  ScheduleSynthesisResult result =
-      synthesizeIndexRelationSchedule(access, 0, options);
-  EXPECT_FALSE(result);
-  EXPECT_EQ(result.status, ScheduleSynthesisStatus::UnsupportedImplicitPadding);
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_EQ(result.schedule->localOutputShape.axes[0].upperExclusive.constant,
+            3);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
-TEST(IndexRelationScheduleTest, RejectsMissingExplicitPhysicalBounds) {
+TEST(IndexRelationScheduleTest, DerivesImpliedPhysicalBounds) {
   PresburgerRelation access =
       relation("(i, o) : (o >= 0, 3 - o >= 0, i - o == 0)", 1);
-  ScheduleSynthesisOptions options;
-  options.searchMode = ScheduleSearchMode::CompleteBounded;
-
-  ScheduleSynthesisResult result =
-      synthesizeIndexRelationSchedule(access, 0, options);
-  EXPECT_FALSE(result);
-  EXPECT_EQ(result.status,
-            ScheduleSynthesisStatus::NotRepresentableWithinGrammar);
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  EXPECT_EQ(
+      result.schedule->localInputCarrier.shape.axes[0].upperExclusive.constant,
+      4);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
 TEST(IndexRelationScheduleTest, RejectsPiecewiseAndReportsBudgets) {
@@ -806,4 +801,140 @@ TEST(IndexRelationScheduleTest, VerifierRejectsMalformedSchedule) {
   IntegerRelation scalar(PresburgerSpace::getRelationSpace(0, 0));
   incompatibleStage.proofStages.back().relation = PresburgerRelation(scalar);
   EXPECT_FALSE(verifyIndexRelationSchedule(incompatibleStage));
+}
+
+TEST(IndexRelationScheduleTest, IsInvariantAcrossRelationSimplification) {
+  auto expectSameShape = [](const DenseShape &lhs, const DenseShape &rhs) {
+    ASSERT_EQ(lhs.axes.size(), rhs.axes.size());
+    for (auto [left, right] : llvm::zip(lhs.axes, rhs.axes)) {
+      EXPECT_EQ(left.lowerInclusive, right.lowerInclusive);
+      EXPECT_EQ(left.upperExclusive, right.upperExclusive);
+    }
+  };
+  auto check = [&](StringRef name, PresburgerRelation access, unsigned numTiles,
+                   const ScheduleSynthesisOptions &options) {
+    SCOPED_TRACE(name);
+    PresburgerRelation simplified = access.simplify();
+    ASSERT_TRUE(access.isEqual(simplified));
+    ScheduleSynthesisResult original =
+        synthesizeIndexRelationSchedule(access, numTiles, options);
+    ScheduleSynthesisResult canonical =
+        synthesizeIndexRelationSchedule(simplified, numTiles, options);
+    ASSERT_EQ(original.status, canonical.status)
+        << original.diagnostic << " versus " << canonical.diagnostic;
+    ASSERT_TRUE(original) << original.diagnostic;
+    ASSERT_TRUE(canonical) << canonical.diagnostic;
+    EXPECT_TRUE(original.schedule->normalizedAccess.isEqual(
+        canonical.schedule->normalizedAccess));
+    expectSameShape(original.schedule->localOutputShape,
+                    canonical.schedule->localOutputShape);
+    expectSameShape(original.schedule->decomposedOutputShape,
+                    canonical.schedule->decomposedOutputShape);
+    expectSameShape(original.schedule->localInputCarrier.shape,
+                    canonical.schedule->localInputCarrier.shape);
+    EXPECT_EQ(
+        original.schedule->localInputCarrier.axesMayContainUnobservedElements,
+        canonical.schedule->localInputCarrier.axesMayContainUnobservedElements);
+    ASSERT_EQ(original.schedule->crop.has_value(),
+              canonical.schedule->crop.has_value());
+    if (original.schedule->crop)
+      EXPECT_EQ(original.schedule->crop->offsets,
+                canonical.schedule->crop->offsets);
+    ASSERT_EQ(original.schedule->window.has_value(),
+              canonical.schedule->window.has_value());
+    if (original.schedule->window)
+      EXPECT_EQ(original.schedule->window->outputToInput,
+                canonical.schedule->window->outputToInput);
+    ASSERT_EQ(original.schedule->transpose.has_value(),
+              canonical.schedule->transpose.has_value());
+    if (original.schedule->transpose)
+      EXPECT_EQ(original.schedule->transpose->resultToSource,
+                canonical.schedule->transpose->resultToSource);
+    ASSERT_EQ(original.schedule->temporalSlice.has_value(),
+              canonical.schedule->temporalSlice.has_value());
+    if (original.schedule->temporalSlice)
+      EXPECT_EQ(original.schedule->temporalSlice->origins,
+                canonical.schedule->temporalSlice->origins);
+    ASSERT_EQ(original.schedule->outputBasisTransition.has_value(),
+              canonical.schedule->outputBasisTransition.has_value());
+    if (original.schedule->outputBasisTransition) {
+      expectSameShape(original.schedule->outputBasisTransition->sourceShape,
+                      canonical.schedule->outputBasisTransition->sourceShape);
+      expectSameShape(original.schedule->outputBasisTransition->resultShape,
+                      canonical.schedule->outputBasisTransition->resultShape);
+      EXPECT_TRUE(
+          original.schedule->outputBasisTransition->resultToSource.isEqual(
+              canonical.schedule->outputBasisTransition->resultToSource));
+    }
+    ASSERT_EQ(original.schedule->basisTransition.has_value(),
+              canonical.schedule->basisTransition.has_value());
+    if (original.schedule->basisTransition) {
+      expectSameShape(original.schedule->basisTransition->sourceShape,
+                      canonical.schedule->basisTransition->sourceShape);
+      expectSameShape(original.schedule->basisTransition->resultShape,
+                      canonical.schedule->basisTransition->resultShape);
+      EXPECT_TRUE(original.schedule->basisTransition->resultToSource.isEqual(
+          canonical.schedule->basisTransition->resultToSource));
+    }
+    ASSERT_EQ(original.schedule->decomposition.axes.size(),
+              canonical.schedule->decomposition.axes.size());
+    for (auto [left, right] :
+         llvm::zip(original.schedule->decomposition.axes,
+                   canonical.schedule->decomposition.axes)) {
+      EXPECT_EQ(left.outputAxis, right.outputAxis);
+      EXPECT_EQ(left.carrierAxis, right.carrierAxis);
+      EXPECT_EQ(left.coefficient, right.coefficient);
+    }
+    EXPECT_EQ(original.schedule->cost.getOperationCount(),
+              canonical.schedule->cost.getOperationCount());
+    EXPECT_EQ(original.schedule->cost.transposes,
+              canonical.schedule->cost.transposes);
+    EXPECT_EQ(original.schedule->cost.basisTransitions,
+              canonical.schedule->cost.basisTransitions);
+    EXPECT_EQ(original.schedule->provenOptimalWithinBudget,
+              canonical.schedule->provenOptimalWithinBudget);
+  };
+
+  ScheduleSynthesisOptions heuristic;
+  check("identity",
+        relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
+                 "i - o == 0)",
+                 1),
+        0, heuristic);
+  check("loose logical bound",
+        relation("(i, o) : (i >= 0, 7 - i >= 0, o >= 0, 3 - o >= 0, "
+                 "i - o == 0)",
+                 1),
+        0, heuristic);
+  check("loose physical bound",
+        relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 7 - o >= 0, "
+                 "i - o == 0)",
+                 1),
+        0, heuristic);
+  check("window",
+        relation("(t, i, p, k) : (t >= 0, 3 - t >= 0, i >= 0, "
+                 "99 - i >= 0, p >= 0, 3 - p >= 0, k >= 0, 2 - k >= 0, "
+                 "i - 8 * t - 2 * p - k - 5 == 0)",
+                 2),
+        1, heuristic);
+  check("transpose",
+        relation("(i, j, x, y) : (i >= 0, 1 - i >= 0, j >= 0, "
+                 "2 - j >= 0, x >= 0, 2 - x >= 0, y >= 0, 1 - y >= 0, "
+                 "i - y == 0, j - x == 0)",
+                 2),
+        0, heuristic);
+  check("holes",
+        relation("(i, p, k) : (i >= 0, 6 - i >= 0, p >= 0, 1 - p >= 0, "
+                 "k >= 0, 1 - k >= 0, i - 4 * p - 2 * k == 0)",
+                 1),
+        0, heuristic);
+
+  ScheduleSynthesisOptions complete;
+  complete.searchMode = ScheduleSearchMode::CompleteBounded;
+  check("basis sandwich",
+        relation("(i, j, o) : (i >= 0, 1 - i >= 0, j >= 0, 2 - j >= 0, "
+                 "o >= 0, 5 - o >= 0, "
+                 "3 * i + j - 2 * o + 5 * (o floordiv 3) == 0)",
+                 2),
+        0, complete);
 }

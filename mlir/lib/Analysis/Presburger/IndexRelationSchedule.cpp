@@ -32,7 +32,6 @@ struct SynthesisState {
   unsigned candidates = 0;
   unsigned proofs = 0;
   ScheduleSynthesisStatus budgetStatus = ScheduleSynthesisStatus::Success;
-  bool sawImplicitPadding = false;
   bool sawTileDependentBasis = false;
   bool searchWasInconclusive = false;
 
@@ -260,10 +259,13 @@ static bool haveSameCanonicalConstraints(const PresburgerRelation &lhs,
 struct SemanticDenseDomain {
   SmallVector<DenseAxisBounds, 4> bounds;
   PresburgerSet context;
+  bool cartesianProductProvenExact;
 
   SemanticDenseDomain(SmallVector<DenseAxisBounds, 4> bounds,
-                      const PresburgerSet &context)
-      : bounds(std::move(bounds)), context(context) {}
+                      const PresburgerSet &context,
+                      bool cartesianProductProvenExact)
+      : bounds(std::move(bounds)), context(context),
+        cartesianProductProvenExact(cartesianProductProvenExact) {}
 };
 
 struct SemanticAffineAccess {
@@ -279,6 +281,33 @@ struct KnownStaticCenterBounds {
 
 static bool staticExtent(const DenseAxisBounds &bounds, int64_t &extent,
                          int64_t &lower);
+
+static bool affineExpressionsAgreeOnDomain(const ScheduleAffineExpr &lhs,
+                                           const ScheduleAffineExpr &rhs,
+                                           const PresburgerSet &domain) {
+  if (lhs.coefficients.size() != rhs.coefficients.size() ||
+      lhs.coefficients.size() !=
+          domain.getNumRangeVars() + domain.getNumSymbolVars())
+    return false;
+  for (const IntegerRelation &disjunct : domain.getAllDisjuncts()) {
+    for (bool negate : {false, true}) {
+      IntegerRelation difference = disjunct;
+      SmallVector<DynamicAPInt, 16> row(difference.getNumCols(),
+                                        DynamicAPInt(0));
+      for (unsigned context = 0; context < lhs.coefficients.size(); ++context) {
+        DynamicAPInt coefficient =
+            DynamicAPInt(lhs.coefficients[context]) - rhs.coefficients[context];
+        row[context] = negate ? -coefficient : coefficient;
+      }
+      DynamicAPInt constant = DynamicAPInt(lhs.constant) - rhs.constant;
+      row.back() = (negate ? -constant : constant) - 1;
+      difference.addInequality(row);
+      if (!difference.isIntegerEmpty())
+        return false;
+    }
+  }
+  return true;
+}
 
 /// Extract a single explicit affine lower and upper bound.  `target` is an
 /// absolute variable position.  All non-context dimensions other than target
@@ -366,7 +395,7 @@ extractSingleAffineOptimum(const SymbolicLexOpt &optimum,
   if (!optimum.unboundedDomain.isIntegerEmpty() ||
       optimum.lexopt.getNumPieces() == 0)
     return std::nullopt;
-  std::optional<ScheduleAffineExpr> commonExpression;
+  SmallVector<ScheduleAffineExpr, 4> pieceExpressions;
   std::optional<PresburgerSet> unionDomain;
   for (const PWMAFunction::Piece &piece : optimum.lexopt.getAllPieces()) {
     if (piece.output.getNumOutputs() != 1)
@@ -391,16 +420,23 @@ extractSingleAffineOptimum(const SymbolicLexOpt &optimum,
         row.back() > DynamicAPInt(std::numeric_limits<int64_t>::max()))
       return std::nullopt;
     expression.constant = int64fromDynamicAPInt(row.back());
-    if (commonExpression && !(*commonExpression == expression))
-      return std::nullopt;
-    commonExpression = std::move(expression);
+    pieceExpressions.push_back(std::move(expression));
     if (!unionDomain)
       unionDomain = piece.domain;
     else
       unionDomain->unionInPlace(piece.domain);
   }
   domain = unionDomain->coalesce();
-  return commonExpression;
+  for (const ScheduleAffineExpr &candidate : pieceExpressions) {
+    bool agreesEverywhere = true;
+    for (auto [piece, expression] :
+         llvm::zip(optimum.lexopt.getAllPieces(), pieceExpressions))
+      agreesEverywhere &=
+          affineExpressionsAgreeOnDomain(candidate, expression, piece.domain);
+    if (agreesEverywhere)
+      return candidate;
+  }
+  return std::nullopt;
 }
 
 /// Recover a single affine functional access semantically. This is the
@@ -692,26 +728,35 @@ static IntegerRelation liftContextToBox(const IntegerRelation &context,
   return box;
 }
 
+static bool proveProposedCoordinateExtrema(const PresburgerSet &domain,
+                                           ArrayRef<DenseAxisBounds> bounds,
+                                           unsigned numTiles);
+
 /// Derive coordinate-wise symbolic extrema, require each to be one affine
-/// piece, reconstruct their Cartesian product, and prove it is the exact
-/// logical domain. This replaces dependence on syntactically explicit bounds.
+/// function semantically across all optimizer pieces, and optionally prove
+/// their Cartesian product is the exact domain. This replaces dependence on
+/// syntactically explicit bounds.
 static std::optional<SemanticDenseDomain>
-deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles) {
+deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles,
+                          bool requireExactCartesianProduct = true) {
   if (domain.getNumDisjuncts() != 1)
     return std::nullopt;
   unsigned numOutputs = domain.getNumRangeVars() - numTiles;
   unsigned numSymbols = domain.getNumSymbolVars();
   SmallVector<DenseAxisBounds, 4> bounds;
-  std::optional<PresburgerSet> commonContext;
+  IntegerRelation contextRelation = domain.getDisjunct(0);
+  contextRelation.convertToLocal(VarKind::Range, numTiles,
+                                 numTiles + numOutputs);
+  PresburgerSet exactContext{PresburgerRelation(contextRelation)};
 
-  // Avoid integer optimization when an exact constant box is already
-  // explicit. Besides being cheaper, this keeps proof cost independent of the
-  // magnitude of otherwise ordinary static tensor extents.
-  if (numTiles == 0 && numSymbols == 0) {
+  // Explicit rows may cheaply propose a box, but semantic endpoint proofs must
+  // establish its coordinate extrema. If the proposal is loose, fall through
+  // to symbolic integer optimization.
+  if (requireExactCartesianProduct) {
     bool explicitBox = true;
     for (unsigned output = 0; output < numOutputs; ++output) {
       std::optional<ExtractedBounds> extracted = extractBounds(
-          domain.getDisjunct(0), output, /*numTiles=*/0, numOutputs,
+          domain.getDisjunct(0), numTiles + output, numTiles, numOutputs,
           /*numInputs=*/0);
       if (!extracted) {
         explicitBox = false;
@@ -719,16 +764,9 @@ deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles) {
       }
       bounds.push_back(extracted->bounds);
     }
-    if (explicitBox) {
-      PresburgerSet universe = PresburgerSet::getUniverse(
-          PresburgerSpace::getSetSpace(/*numDims=*/0, /*numSymbols=*/0));
-      IntegerRelation box = liftContextToBox(universe.getDisjunct(0), bounds,
-                                             /*numTiles=*/0, /*numSymbols=*/0);
-      if (haveSameCanonicalConstraints(
-              PresburgerRelation(domain.getDisjunct(0)),
-              PresburgerRelation(box)))
-        return SemanticDenseDomain(std::move(bounds), universe);
-    }
+    if (explicitBox && proveProposedCoordinateExtrema(domain, bounds, numTiles))
+      return SemanticDenseDomain(std::move(bounds), exactContext,
+                                 /*cartesianProductProvenExact=*/false);
     bounds.clear();
   }
 
@@ -750,11 +788,6 @@ deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles) {
       lowerExpr.constant = *lower;
       upperExpr.constant = *upper;
       bounds.push_back({lowerExpr, upperExpr});
-      PresburgerSet universe = PresburgerSet::getUniverse(
-          PresburgerSpace::getSetSpace(/*numDims=*/0, /*numSymbols=*/0));
-      if (commonContext && !commonContext->isEqual(universe))
-        return std::nullopt;
-      commonContext = universe;
       continue;
     }
 
@@ -793,69 +826,155 @@ deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles) {
     }
     if (!lower || !upper || !minimumDomain.isEqual(maximumDomain))
       return std::nullopt;
-    if (commonContext && !commonContext->isEqual(minimumDomain))
+    if (!exactContext.isEqual(minimumDomain))
       return std::nullopt;
-    commonContext = minimumDomain;
     if (!checkedAdd(upper->constant, 1, upper->constant))
       return std::nullopt;
     bounds.push_back({*lower, *upper});
   }
 
-  if (!commonContext) {
-    // Rank-zero output: its context is the exact projected domain.
-    commonContext = domain;
+  if (requireExactCartesianProduct) {
+    IntegerRelation box = liftContextToBox(exactContext.getDisjunct(0), bounds,
+                                           numTiles, numSymbols);
+    PresburgerSet boxSet{PresburgerRelation(box)};
+    if (!domain.isEqual(boxSet))
+      return std::nullopt;
   }
-  if (commonContext->getNumDisjuncts() != 1)
-    return std::nullopt;
-  IntegerRelation box = liftContextToBox(commonContext->getDisjunct(0), bounds,
-                                         numTiles, numSymbols);
-  PresburgerSet boxSet{PresburgerRelation(box)};
-  if (!domain.isEqual(boxSet))
-    return std::nullopt;
-  return SemanticDenseDomain(std::move(bounds), *commonContext);
+  bool cartesianProductProvenExact = requireExactCartesianProduct;
+  return SemanticDenseDomain(std::move(bounds), exactContext,
+                             cartesianProductProvenExact);
 }
 
-/// Drop constraints that mention a physical input. The remaining relation is
-/// the caller-declared logical iteration domain, before source feasibility can
-/// clip it. A difference from the actual projected domain is implicit padding.
+static std::optional<bool>
+proveDenseBoundsExact(const PresburgerSet &domain,
+                      const SemanticDenseDomain &denseDomain, unsigned numTiles,
+                      SynthesisState &state) {
+  if (denseDomain.cartesianProductProvenExact)
+    return true;
+  if (denseDomain.context.getNumDisjuncts() != 1)
+    return false;
+  IntegerRelation box =
+      liftContextToBox(denseDomain.context.getDisjunct(0), denseDomain.bounds,
+                       numTiles, domain.getNumSymbolVars());
+  return state.proveEqual(domain, PresburgerRelation(box));
+}
+
+/// Project tile variables and logical outputs while retaining symbols as
+/// context and physical input coordinates as set dimensions. The resulting
+/// global shape can back a basis transition hoisted outside the tile loop, and
+/// its extrema are invariant under constraint-system simplification.
 static PresburgerSet
-getDeclaredLogicalDomain(const PresburgerRelation &normalized) {
-  const IntegerRelation &source = normalized.getDisjunct(0);
-  unsigned domainRank = normalized.getNumDomainVars();
-  unsigned numInputs = normalized.getNumRangeVars();
-  unsigned numSymbols = normalized.getNumSymbolVars();
-  unsigned numLocals = source.getNumLocalVars();
-  PresburgerSpace setSpace =
-      PresburgerSpace::getSetSpace(domainRank, numSymbols, numLocals);
-  IntegerRelation result(setSpace);
-  unsigned inputBegin = domainRank;
-  unsigned sourceSymbolBegin = inputBegin + numInputs;
-  unsigned resultSymbolBegin = domainRank;
-  auto copyIfInputIndependent = [&](ArrayRef<DynamicAPInt> sourceRow,
-                                    bool equality) {
-    if (llvm::any_of(sourceRow.slice(inputBegin, numInputs),
-                     [](const DynamicAPInt &value) { return value != 0; }))
-      return;
-    SmallVector<DynamicAPInt, 16> row(setSpace.getNumVars() + 1,
-                                      DynamicAPInt(0));
-    for (unsigned domain = 0; domain < domainRank; ++domain)
-      row[domain] = sourceRow[domain];
+getPhysicalIndexDomain(const PresburgerRelation &normalized) {
+  IntegerRelation projected = normalized.getDisjunct(0);
+  projected.convertToLocal(VarKind::Domain, 0, normalized.getNumDomainVars());
+  return PresburgerSet(PresburgerRelation(projected));
+}
+
+/// Prove that both endpoints proposed by explicit bound constraints are
+/// attained for every point in the exact context. The explicit constraints
+/// themselves prove containment. This semantic endpoint certificate proves
+/// coordinate-wise extrema, but the set may still have holes or coupling.
+static bool proveProposedCoordinateExtrema(const PresburgerSet &domain,
+                                           ArrayRef<DenseAxisBounds> bounds,
+                                           unsigned numTiles) {
+  unsigned numCoordinates = domain.getNumRangeVars() - numTiles;
+  unsigned numSymbols = domain.getNumSymbolVars();
+  if (bounds.size() != numCoordinates || domain.getNumDisjuncts() != 1)
+    return false;
+
+  IntegerRelation context = domain.getDisjunct(0);
+  context.convertToLocal(VarKind::Range, numTiles, numTiles + numCoordinates);
+  PresburgerSet exactContext{PresburgerRelation(context)};
+
+  auto endpointIsAttained = [&](unsigned coordinate,
+                                const ScheduleAffineExpr &endpoint,
+                                bool upperExclusive) {
+    IntegerRelation boundary = domain.getDisjunct(0);
+    SmallVector<DynamicAPInt, 16> equality(boundary.getNumCols(),
+                                           DynamicAPInt(0));
+    equality[numTiles + coordinate] = 1;
+    for (unsigned tile = 0; tile < numTiles; ++tile)
+      equality[tile] = -DynamicAPInt(endpoint.coefficients[tile]);
     for (unsigned symbol = 0; symbol < numSymbols; ++symbol)
-      row[resultSymbolBegin + symbol] = sourceRow[sourceSymbolBegin + symbol];
-    for (unsigned local = 0; local < numLocals; ++local)
-      row[resultSymbolBegin + numSymbols + local] =
-          sourceRow[sourceSymbolBegin + numSymbols + local];
-    row.back() = sourceRow.back();
-    if (equality)
-      result.addEquality(row);
-    else
-      result.addInequality(row);
+      equality[numTiles + numCoordinates + symbol] =
+          -DynamicAPInt(endpoint.coefficients[numTiles + symbol]);
+    equality.back() = -DynamicAPInt(endpoint.constant);
+    if (upperExclusive)
+      equality.back() += 1;
+    boundary.addEquality(equality);
+    boundary.convertToLocal(VarKind::Range, numTiles,
+                            numTiles + numCoordinates);
+    if (numTiles + numSymbols == 0)
+      return !PresburgerSet(PresburgerRelation(boundary)).isIntegerEmpty();
+    return PresburgerSet(PresburgerRelation(boundary)).isEqual(exactContext);
   };
-  for (unsigned row = 0; row < source.getNumInequalities(); ++row)
-    copyIfInputIndependent(source.getInequality(row), /*equality=*/false);
-  for (unsigned row = 0; row < source.getNumEqualities(); ++row)
-    copyIfInputIndependent(source.getEquality(row), /*equality=*/true);
-  return PresburgerSet(PresburgerRelation(result));
+
+  for (unsigned coordinate = 0; coordinate < numCoordinates; ++coordinate)
+    if (!endpointIsAttained(coordinate, bounds[coordinate].lowerInclusive,
+                            /*upperExclusive=*/false) ||
+        !endpointIsAttained(coordinate, bounds[coordinate].upperExclusive,
+                            /*upperExclusive=*/true))
+      return false;
+  return true;
+}
+
+static std::optional<SemanticDenseDomain>
+deriveSemanticPhysicalBounds(const PresburgerRelation &normalized,
+                             unsigned numTiles) {
+  unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
+  unsigned numInputs = normalized.getNumRangeVars();
+  // Let explicit constant rows propose cheap bounds for very large static
+  // tensors. Accept them only after proving the coordinate extrema
+  // semantically; otherwise fall through to symbolic integer optimization.
+  {
+    IntegerRelation relation =
+        canonicalizeConstraintRows(normalized.getDisjunct(0));
+    unsigned inputBegin = numTiles + numOutputs;
+    SmallVector<DenseAxisBounds, 4> bounds;
+    bool foundAllBounds = true;
+    for (unsigned input = 0; input < numInputs && foundAllBounds; ++input) {
+      std::optional<ExtractedBounds> extracted = extractBounds(
+          relation, inputBegin + input, numTiles, numOutputs, numInputs);
+      int64_t extent, lower;
+      if (!extracted || !staticExtent(extracted->bounds, extent, lower)) {
+        foundAllBounds = false;
+        break;
+      }
+      bounds.push_back(extracted->bounds);
+    }
+    if (foundAllBounds && bounds.size() == numInputs) {
+      PresburgerSet physicalDomain = getPhysicalIndexDomain(normalized);
+      SmallVector<DenseAxisBounds, 4> symbolOnlyBounds = bounds;
+      for (DenseAxisBounds &axis : symbolOnlyBounds) {
+        axis.lowerInclusive.coefficients.erase(
+            axis.lowerInclusive.coefficients.begin(),
+            axis.lowerInclusive.coefficients.begin() + numTiles);
+        axis.upperExclusive.coefficients.erase(
+            axis.upperExclusive.coefficients.begin(),
+            axis.upperExclusive.coefficients.begin() + numTiles);
+      }
+      if (proveProposedCoordinateExtrema(physicalDomain, symbolOnlyBounds,
+                                         /*numTiles=*/0)) {
+        IntegerRelation context = physicalDomain.getDisjunct(0);
+        context.convertToLocal(VarKind::Range, 0, numInputs);
+        return SemanticDenseDomain(std::move(bounds),
+                                   PresburgerSet(PresburgerRelation(context)),
+                                   /*cartesianProductProvenExact=*/false);
+      }
+    }
+  }
+  std::optional<SemanticDenseDomain> semantic = deriveSemanticDenseDomain(
+      getPhysicalIndexDomain(normalized), /*numTiles=*/0,
+      /*requireExactCartesianProduct=*/false);
+  if (!semantic)
+    return std::nullopt;
+  for (DenseAxisBounds &axis : semantic->bounds) {
+    axis.lowerInclusive.coefficients.insert(
+        axis.lowerInclusive.coefficients.begin(), numTiles, 0);
+    axis.upperExclusive.coefficients.insert(
+        axis.upperExclusive.coefficients.begin(), numTiles, 0);
+  }
+  return semantic;
 }
 
 static std::optional<ScheduleAffineExpr>
@@ -1070,12 +1189,18 @@ static void absorbCropIntoExistingTemporalSlice(
 
 static PresburgerRelation
 buildNormalizeOutputStage(const PresburgerRelation &normalized,
-                          ArrayRef<DenseAxisBounds> bounds, unsigned numTiles) {
+                          ArrayRef<DenseAxisBounds> bounds, unsigned numTiles,
+                          bool preserveExactDomain = false) {
   PresburgerSet domain = normalized.getDomainSet();
-  IntegerRelation stage = domain.getDisjunct(0);
   unsigned domainRank = normalized.getNumDomainVars();
   unsigned numOutputs = domainRank - numTiles;
   unsigned numSymbols = normalized.getNumSymbolVars();
+  IntegerRelation stage = domain.getDisjunct(0);
+  if (!preserveExactDomain) {
+    IntegerRelation context = stage;
+    context.convertToLocal(VarKind::Range, numTiles, domainRank);
+    stage = liftContextToBox(context, bounds, numTiles, numSymbols);
+  }
   stage.convertVarKind(VarKind::SetDim, 0, domainRank, VarKind::Domain, 0);
   stage.appendVar(VarKind::Range, domainRank);
   unsigned rangeBegin = domainRank;
@@ -1552,7 +1677,7 @@ buildBlockedRowMajorBasis(const BlockedBasisCandidate &result,
 
 static std::optional<TransformationSchedule> tryDirectAffine(
     const PresburgerRelation &normalized, unsigned numTiles,
-    SynthesisState &state, bool domainAlreadyProvenDense = false,
+    SynthesisState &state,
     std::optional<KnownStaticCenterBounds> knownBounds = std::nullopt,
     bool candidateAlreadyBegun = false) {
   if (!candidateAlreadyBegun && !state.beginCandidate())
@@ -1567,7 +1692,6 @@ static std::optional<TransformationSchedule> tryDirectAffine(
 
   SmallVector<DenseAxisBounds, 4> knownOutputBounds;
   std::optional<SemanticDenseDomain> denseDomain;
-  std::optional<PresburgerSet> declaredDomain;
   if (knownBounds) {
     if (knownBounds->outputExtents.size() != numOutputs ||
         knownBounds->inputExtents.size() != numInputs ||
@@ -1580,10 +1704,8 @@ static std::optional<TransformationSchedule> tryDirectAffine(
       knownOutputBounds.push_back(zeroBasedBounds(expression));
     }
   } else {
-    declaredDomain = domainAlreadyProvenDense
-                         ? normalized.getDomainSet()
-                         : getDeclaredLogicalDomain(normalized);
-    denseDomain = deriveSemanticDenseDomain(*declaredDomain, numTiles);
+    denseDomain =
+        deriveSemanticDenseDomain(normalized.getDomainSet(), numTiles);
     if (!denseDomain)
       return std::nullopt;
   }
@@ -1594,10 +1716,10 @@ static std::optional<TransformationSchedule> tryDirectAffine(
       getEqualityCandidateRows(relation);
 
   // A dense carrier can box holes in an access footprint, but the physical
-  // source itself must still be an explicitly bounded Cartesian domain.
+  // coordinate bounds are semantic extrema of the exact access relation.
   SmallVector<DenseAxisBounds, 4> physicalBounds;
-  for (unsigned input = 0; input < numInputs; ++input) {
-    if (knownBounds) {
+  if (knownBounds) {
+    for (unsigned input = 0; input < numInputs; ++input) {
       ScheduleAffineExpr lower, upper;
       lower.coefficients.resize(numTiles + numSymbols, 0);
       upper.coefficients.resize(numTiles + numSymbols, 0);
@@ -1606,26 +1728,14 @@ static std::optional<TransformationSchedule> tryDirectAffine(
                       upper.constant))
         return std::nullopt;
       physicalBounds.push_back({lower, upper});
-    } else {
-      std::optional<ExtractedBounds> bounds = extractBounds(
-          relation, inputBegin + input, numTiles, numOutputs, numInputs);
-      if (!bounds)
-        return std::nullopt;
-      physicalBounds.push_back(bounds->bounds);
     }
+  } else {
+    std::optional<SemanticDenseDomain> physicalDomain =
+        deriveSemanticPhysicalBounds(normalized, numTiles);
+    if (!physicalDomain || physicalDomain->bounds.size() != numInputs)
+      return std::nullopt;
+    physicalBounds = std::move(physicalDomain->bounds);
   }
-  if (!domainAlreadyProvenDense)
-    for (unsigned r = 0; r < relation.getNumInequalities(); ++r) {
-      ArrayRef<DynamicAPInt> row = relation.getInequality(r);
-      unsigned outputUses = llvm::count_if(
-          row.slice(numTiles, numOutputs),
-          [](const DynamicAPInt &coefficient) { return coefficient != 0; });
-      unsigned inputUses = llvm::count_if(
-          row.slice(inputBegin, numInputs),
-          [](const DynamicAPInt &coefficient) { return coefficient != 0; });
-      if (inputUses > 1 || (inputUses != 0 && outputUses != 0))
-        return std::nullopt;
-    }
 
   SmallVector<ScheduleAffineExpr, 4> origins(numInputs);
   SmallVector<SmallVector<int64_t, 4>, 4> matrix(
@@ -1684,7 +1794,7 @@ static std::optional<TransformationSchedule> tryDirectAffine(
     // relations often express the same affine function through noncanonical
     // div pieces. The basis search has a separate exact permutation
     // enumerator for those centers.
-    if (!semantic && !domainAlreadyProvenDense)
+    if (!semantic)
       semantic = extractSemanticAffineAccess(normalized, numTiles);
     if (!semantic)
       return std::nullopt;
@@ -1860,11 +1970,6 @@ static std::optional<TransformationSchedule> tryDirectAffine(
     schedule.localInputCarrier.axesMayContainUnobservedElements.push_back(
         !isDenseOneDimensionalImage(matrix[input], localBounds));
   }
-  if (!domainAlreadyProvenDense &&
-      !normalized.getDomainSet().isEqual(*declaredDomain)) {
-    state.sawImplicitPadding = true;
-    return std::nullopt;
-  }
   return schedule;
 }
 
@@ -1883,9 +1988,6 @@ static std::optional<TransformationSchedule> tryPurePermutation(
     return std::nullopt;
 
   SmallVector<DenseAxisBounds, 4> outputBounds;
-  IntegerRelation relation =
-      canonicalizeConstraintRows(normalized.getDisjunct(0));
-  unsigned inputBegin = numTiles + numOutputs;
   SmallVector<int64_t, 4> outputExtents, inputExtents, inputLowers;
   if (knownBounds) {
     if (knownBounds->outputExtents.size() != numOutputs ||
@@ -1916,11 +2018,13 @@ static std::optional<TransformationSchedule> tryPurePermutation(
         return std::nullopt;
       outputExtents.push_back(extent);
     }
-    for (unsigned input = 0; input < numInputs; ++input) {
-      std::optional<ExtractedBounds> bounds = extractBounds(
-          relation, inputBegin + input, numTiles, numOutputs, numInputs);
+    std::optional<SemanticDenseDomain> physicalDomain =
+        deriveSemanticPhysicalBounds(normalized, numTiles);
+    if (!physicalDomain || physicalDomain->bounds.size() != numInputs)
+      return std::nullopt;
+    for (const DenseAxisBounds &bounds : physicalDomain->bounds) {
       int64_t extent, lower;
-      if (!bounds || !staticExtent(bounds->bounds, extent, lower))
+      if (!staticExtent(bounds, extent, lower))
         return std::nullopt;
       inputExtents.push_back(extent);
       inputLowers.push_back(lower);
@@ -1997,15 +2101,11 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
                  SynthesisState &state, bool &sawDynamicShape) {
   if (!state.beginCandidate())
     return std::nullopt;
-  IntegerRelation relation =
-      canonicalizeConstraintRows(normalized.getDisjunct(0));
   unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
   unsigned numInputs = normalized.getNumRangeVars();
-  unsigned inputBegin = numTiles + numOutputs;
 
-  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
   std::optional<SemanticDenseDomain> denseDomain =
-      deriveSemanticDenseDomain(declaredDomain, numTiles);
+      deriveSemanticDenseDomain(normalized.getDomainSet(), numTiles);
   if (!denseDomain)
     return std::nullopt;
   ArrayRef<DenseAxisBounds> outputBounds = denseDomain->bounds;
@@ -2019,13 +2119,13 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
     (void)lower;
     outputExtents.push_back(extent);
   }
-  for (unsigned i = 0; i < numInputs; ++i) {
-    auto bound = extractBounds(relation, inputBegin + i, numTiles, numOutputs,
-                               numInputs);
-    if (!bound)
-      return std::nullopt;
+  std::optional<SemanticDenseDomain> physicalDomain =
+      deriveSemanticPhysicalBounds(normalized, numTiles);
+  if (!physicalDomain || physicalDomain->bounds.size() != numInputs)
+    return std::nullopt;
+  for (const DenseAxisBounds &bounds : physicalDomain->bounds) {
     int64_t extent, lower;
-    if (!staticExtent(bound->bounds, extent, lower)) {
+    if (!staticExtent(bounds, extent, lower)) {
       sawDynamicShape = true;
       return std::nullopt;
     }
@@ -2100,24 +2200,9 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
   PresburgerRelation factorized = normalizeStage;
   factorized.compose(temporalStage);
   factorized.compose(basis);
-  std::optional<bool> equal;
-  bool basisProvesFullDomain = false;
-  // With no tile prefix and zero-based output bounds, the basis relation may
-  // already be the normalized access. Proving that smaller relation first
-  // avoids an expensive subtraction after composing two identity stages.
-  if (numTiles == 0) {
-    equal = state.proveEqual(normalized, basis);
-    basisProvesFullDomain = equal && *equal;
-  }
-  if (!equal || !*equal)
-    equal = state.proveEqual(normalized, factorized);
+  std::optional<bool> equal = state.proveEqual(normalized, factorized);
   if (!equal || !*equal)
     return std::nullopt;
-  if (!basisProvesFullDomain &&
-      !normalized.getDomainSet().isEqual(declaredDomain)) {
-    state.sawImplicitPadding = true;
-    return std::nullopt;
-  }
   TransformationSchedule schedule(numTiles, normalized, factorized);
   for (int64_t extent : outputExtents) {
     ScheduleAffineExpr expr;
@@ -2164,21 +2249,20 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   unsigned inputBegin = numTiles + numOutputs;
   unsigned symbolBegin = inputBegin + numInputs;
 
-  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
   std::optional<SemanticDenseDomain> denseDomain =
-      deriveSemanticDenseDomain(declaredDomain, numTiles);
+      deriveSemanticDenseDomain(normalized.getDomainSet(), numTiles);
   if (!denseDomain)
     return std::nullopt;
   ArrayRef<DenseAxisBounds> outputBounds = denseDomain->bounds;
 
   SmallVector<int64_t, 4> inputExtents, inputLowers;
-  for (unsigned input = 0; input < numInputs; ++input) {
-    auto bound = extractBounds(relation, inputBegin + input, numTiles,
-                               numOutputs, numInputs);
-    if (!bound)
-      return std::nullopt;
+  std::optional<SemanticDenseDomain> physicalDomain =
+      deriveSemanticPhysicalBounds(normalized, numTiles);
+  if (!physicalDomain || physicalDomain->bounds.size() != numInputs)
+    return std::nullopt;
+  for (const DenseAxisBounds &bounds : physicalDomain->bounds) {
     int64_t extent, lower;
-    if (!staticExtent(bound->bounds, extent, lower)) {
+    if (!staticExtent(bounds, extent, lower)) {
       sawDynamicShape = true;
       return std::nullopt;
     }
@@ -2382,11 +2466,6 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   schedule.localInputCarrier.axesMayContainUnobservedElements.push_back(
       !isDenseOneDimensionalImage(outputCoefficients, localBounds));
 
-  if (!normalized.getDomainSet().isEqual(declaredDomain)) {
-    state.sawImplicitPadding = true;
-    return std::nullopt;
-  }
-
   return schedule;
 }
 
@@ -2437,18 +2516,14 @@ static bool shapeDependsOnTiles(const DenseShape &shape, unsigned numTiles) {
 static std::optional<TransformationSchedule>
 tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
                  SynthesisState &state, bool &sawDynamicShape) {
-  IntegerRelation relation =
-      canonicalizeConstraintRows(normalized.getDisjunct(0));
   unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
   unsigned numInputs = normalized.getNumRangeVars();
   unsigned numSymbols = normalized.getNumSymbolVars();
   if (numOutputs == 0 || numInputs == 0)
     return std::nullopt;
-  unsigned inputBegin = numTiles + numOutputs;
 
-  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
   std::optional<SemanticDenseDomain> denseDomain =
-      deriveSemanticDenseDomain(declaredDomain, numTiles);
+      deriveSemanticDenseDomain(normalized.getDomainSet(), numTiles);
   if (!denseDomain)
     return std::nullopt;
 
@@ -2462,19 +2537,18 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
     outputShape.axes.push_back(zeroBasedBounds(*extent));
   }
   SmallVector<DenseAxisBounds, 4> physicalInputBounds;
-  for (unsigned input = 0; input < numInputs; ++input) {
-    std::optional<ExtractedBounds> bounds = extractBounds(
-        relation, inputBegin + input, numTiles, numOutputs, numInputs);
-    if (!bounds)
-      return std::nullopt;
-    std::optional<ScheduleAffineExpr> extent =
-        getZeroBasedExtent(bounds->bounds);
+  std::optional<SemanticDenseDomain> physicalDomain =
+      deriveSemanticPhysicalBounds(normalized, numTiles);
+  if (!physicalDomain || physicalDomain->bounds.size() != numInputs)
+    return std::nullopt;
+  for (const DenseAxisBounds &bounds : physicalDomain->bounds) {
+    std::optional<ScheduleAffineExpr> extent = getZeroBasedExtent(bounds);
     if (!extent)
       return std::nullopt;
     if (!extent->isConstant())
       sawDynamicShape = true;
     inputShape.axes.push_back(zeroBasedBounds(*extent));
-    physicalInputBounds.push_back(bounds->bounds);
+    physicalInputBounds.push_back(bounds);
   }
 
   std::optional<BlockedBasisEnumeration> outputBases =
@@ -2486,13 +2560,13 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
   bool factorizationTruncated = !outputBases->complete || !inputBases->complete;
 
   PresburgerRelation normalizeStage =
-      buildNormalizeOutputStage(normalized, denseDomain->bounds, numTiles);
+      buildNormalizeOutputStage(normalized, denseDomain->bounds, numTiles,
+                                /*preserveExactDomain=*/true);
   PresburgerRelation zeroBasedToPhysical = normalizeStage;
   zeroBasedToPhysical.inverse();
   zeroBasedToPhysical.compose(normalized);
 
   std::optional<TransformationSchedule> best;
-  std::optional<bool> exactLogicalDomain;
   const BlockedBasisCandidate &originalOutputBasis =
       outputBases->shapes.front();
   const BlockedBasisCandidate &originalInputBasis = inputBases->shapes.front();
@@ -2603,8 +2677,7 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
         centerBounds.emplace(KnownStaticCenterBounds{
             staticOutputExtents, staticInputExtents, staticInputLowers});
       std::optional<TransformationSchedule> affine =
-          tryDirectAffine(center, numTiles, state,
-                          /*domainAlreadyProvenDense=*/true, centerBounds,
+          tryDirectAffine(center, numTiles, state, centerBounds,
                           /*candidateAlreadyBegun=*/true);
       if (!affine && state.budgetStatus == ScheduleSynthesisStatus::Success)
         affine = tryPurePermutation(center, numTiles, state, centerBounds);
@@ -2657,12 +2730,12 @@ tryBasisSandwich(const PresburgerRelation &normalized, unsigned numTiles,
         return best;
       if (!*equal)
         continue;
-      if (!exactLogicalDomain)
-        exactLogicalDomain = normalized.getDomainSet().isEqual(declaredDomain);
-      if (!*exactLogicalDomain) {
-        state.sawImplicitPadding = true;
-        return std::nullopt;
-      }
+      std::optional<bool> exactBounds = proveDenseBoundsExact(
+          normalized.getDomainSet(), *denseDomain, numTiles, state);
+      if (!exactBounds)
+        return best;
+      if (!*exactBounds)
+        continue;
       candidate.reconstructedAccess = reconstructed;
       populateScheduleCost(candidate);
       if (!best || isBetterSchedule(candidate, *best))
@@ -2750,8 +2823,6 @@ presburger::stringifyScheduleSynthesisStatus(ScheduleSynthesisStatus status) {
     return "dynamic radix decomposition must be exposed in the relation";
   case ScheduleSynthesisStatus::UnsupportedTileDependentBasis:
     return "a basis transition cannot depend on tile variables";
-  case ScheduleSynthesisStatus::UnsupportedImplicitPadding:
-    return "implicit padding is unsupported";
   case ScheduleSynthesisStatus::NoCandidateFound:
     return "no candidate found";
   case ScheduleSynthesisStatus::NotRepresentableWithinGrammar:
@@ -2860,17 +2931,6 @@ ScheduleSynthesisResult presburger::synthesizeIndexRelationSchedule(
   if (state.budgetStatus != ScheduleSynthesisStatus::Success)
     return makeFailure(state.budgetStatus,
                        stringifyScheduleSynthesisStatus(state.budgetStatus),
-                       state);
-  if (state.sawImplicitPadding)
-    return makeFailure(ScheduleSynthesisStatus::UnsupportedImplicitPadding,
-                       "the dense logical box reaches outside the source "
-                       "domain",
-                       state);
-  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
-  if (!normalized.getDomainSet().isEqual(declaredDomain))
-    return makeFailure(ScheduleSynthesisStatus::UnsupportedImplicitPadding,
-                       "the dense logical box reaches outside the source "
-                       "domain",
                        state);
   if (state.sawTileDependentBasis)
     return makeFailure(

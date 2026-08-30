@@ -30,7 +30,6 @@ enum class ScheduleSynthesisStatus {
   UnsupportedLocalDivision,
   UnsupportedDynamicRadix,
   UnsupportedTileDependentBasis,
-  UnsupportedImplicitPadding,
   NoCandidateFound,
   NotRepresentableWithinGrammar,
   SearchBudgetExceeded,
@@ -230,7 +229,10 @@ struct ScheduleSynthesisResult {
 /// On success, `normalizedAccess` and `reconstructedAccess` are oriented as
 /// `(tile variables, logical output indices) -> input indices` and have been
 /// proved equal with PresburgerRelation::isEqual().  The implementation never
-/// returns a masked or conditional logical domain.
+/// returns a masked or conditional logical domain. Discovery uses semantic
+/// projection and implication checks so equivalent constraint spellings,
+/// including redundant-constraint removal by simplify(), do not determine the
+/// accepted shape or schedule.
 ScheduleSynthesisResult
 synthesizeIndexRelationSchedule(const PresburgerRelation &access,
                                 unsigned numTileVariables,

@@ -108,8 +108,12 @@ The implementation uses these Presburger primitives as semantic machinery:
    returned primitive stages.
 8. `PresburgerRelation::isEqual` is the final soundness boundary.
 
-All descriptor coefficients are checked before narrowing to `int64_t`, and
-schedule arithmetic uses checked addition and multiplication.
+Internal relation, volume, stride, and factorization arithmetic uses
+`DynamicAPInt`. Individual tensor extents and emitted operation attributes
+remain `int64_t` where required by MLIR APIs, but an intermediate row-major
+volume or proof coefficient exceeding `int64_t` is not itself a rejection
+condition. Conversion occurs only when a value must be materialized in a
+schedule descriptor; checked `int64_t` arithmetic remains at that boundary.
 
 ## Exact-dense logical domains
 

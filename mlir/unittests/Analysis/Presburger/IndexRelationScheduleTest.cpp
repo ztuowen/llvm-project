@@ -268,6 +268,79 @@ TEST(IndexRelationScheduleTest, StaticReshapeIgnoresConstraintScaling) {
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
 
+TEST(IndexRelationScheduleTest, StaticReshapeUsesArbitraryPrecisionVolume) {
+  // Both shapes have volume 16e18, exceeding signed int64, while every emitted
+  // tensor extent and address coefficient still fits in int64.
+  IntegerRelation integerRelation(
+      PresburgerSpace::getRelationSpace(/*numDomain=*/2, /*numRange=*/2));
+  auto addBounds = [&](unsigned variable, int64_t extent) {
+    SmallVector<DynamicAPInt, 8> lower(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+    lower[variable] = 1;
+    integerRelation.addInequality(lower);
+    SmallVector<DynamicAPInt, 8> upper(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+    upper[variable] = -1;
+    upper.back() = DynamicAPInt(extent - 1);
+    integerRelation.addInequality(upper);
+  };
+  addBounds(0, 8000000000LL);
+  addBounds(1, 2000000000LL);
+  addBounds(2, 4000000000LL);
+  addBounds(3, 4000000000LL);
+  SmallVector<DynamicAPInt, 8> address(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+  address[0] = DynamicAPInt(2000000000LL);
+  address[1] = 1;
+  address[2] = DynamicAPInt(-4000000000LL);
+  address[3] = -1;
+  integerRelation.addEquality(address);
+  PresburgerRelation access(integerRelation);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->sourceShape),
+      SmallVector<int64_t>({8000000000LL, 2000000000LL}));
+  EXPECT_EQ(
+      getStaticShapeExtents(result.schedule->basisTransition->resultShape),
+      SmallVector<int64_t>({4000000000LL, 4000000000LL}));
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
+TEST(IndexRelationScheduleTest, NormalizesArbitraryPrecisionEquality) {
+  IntegerRelation integerRelation(
+      PresburgerSpace::getRelationSpace(/*numDomain=*/2, /*numRange=*/1));
+  auto addBounds = [&](unsigned variable, int64_t extent) {
+    SmallVector<DynamicAPInt, 8> lower(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+    lower[variable] = 1;
+    integerRelation.addInequality(lower);
+    SmallVector<DynamicAPInt, 8> upper(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+    upper[variable] = -1;
+    upper.back() = DynamicAPInt(extent - 1);
+    integerRelation.addInequality(upper);
+  };
+  addBounds(0, 2);
+  addBounds(1, 3);
+  addBounds(2, 6);
+  DynamicAPInt scale = DynamicAPInt(4000000000LL) * 4000000000LL;
+  SmallVector<DynamicAPInt, 8> address(integerRelation.getNumCols(),
+                                       DynamicAPInt(0));
+  address[0] = scale * 3;
+  address[1] = scale;
+  address[2] = -scale;
+  integerRelation.addEquality(address);
+
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(
+      PresburgerRelation(integerRelation), /*numTileVariables=*/0);
+  ASSERT_TRUE(result) << result.diagnostic;
+  ASSERT_TRUE(result.schedule->basisTransition);
+  EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
+}
+
 TEST(IndexRelationScheduleTest, HoistsReshapeOutsideTemporalWindow) {
   // Flatten [2, 4] outside the tile, then access z = 2t + 2p + k.
   PresburgerRelation access =

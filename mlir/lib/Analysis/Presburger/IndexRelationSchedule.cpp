@@ -10,6 +10,7 @@
 #include "mlir/Analysis/Presburger/Matrix.h"
 #include "mlir/Analysis/Presburger/PWMAFunction.h"
 #include "mlir/Analysis/Presburger/Simplex.h"
+#include "mlir/Analysis/Presburger/Utils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -98,40 +99,14 @@ static bool hasAnyNonZero(ArrayRef<int64_t> row, unsigned begin, unsigned end) {
 /// Convert A : (tile, input) -> output to F : (tile, output) -> input.
 static PresburgerRelation reorientAccess(const PresburgerRelation &access,
                                          unsigned numTileVariables) {
-  unsigned oldDomain = access.getNumDomainVars();
-  unsigned numInputs = oldDomain - numTileVariables;
+  unsigned numInputs = access.getNumDomainVars() - numTileVariables;
   unsigned numOutputs = access.getNumRangeVars();
-  unsigned numSymbols = access.getNumSymbolVars();
-  const IntegerRelation &source = access.getDisjunct(0);
-  unsigned numLocals = source.getNumLocalVars();
-  PresburgerSpace newSpace = PresburgerSpace::getRelationSpace(
-      numTileVariables + numOutputs, numInputs, numSymbols, numLocals);
-  IntegerRelation result(newSpace);
-
-  auto remapRow = [&](ArrayRef<DynamicAPInt> oldRow) {
-    SmallVector<DynamicAPInt, 16> row(newSpace.getNumVars() + 1,
-                                      DynamicAPInt(0));
-    for (unsigned i = 0; i < numTileVariables; ++i)
-      row[i] = oldRow[i];
-    for (unsigned i = 0; i < numInputs; ++i)
-      row[numTileVariables + numOutputs + i] = oldRow[numTileVariables + i];
-    for (unsigned i = 0; i < numOutputs; ++i)
-      row[numTileVariables + i] = oldRow[oldDomain + i];
-    for (unsigned i = 0; i < numSymbols; ++i)
-      row[numTileVariables + numOutputs + numInputs + i] =
-          oldRow[oldDomain + numOutputs + i];
-    for (unsigned i = 0; i < numLocals; ++i)
-      row[numTileVariables + numOutputs + numInputs + numSymbols + i] =
-          oldRow[oldDomain + numOutputs + numSymbols + i];
-    row.back() = oldRow.back();
-    return row;
-  };
-
-  for (unsigned i = 0; i < source.getNumInequalities(); ++i)
-    result.addInequality(remapRow(source.getInequality(i)));
-  for (unsigned i = 0; i < source.getNumEqualities(); ++i)
-    result.addEquality(remapRow(source.getEquality(i)));
-  return PresburgerRelation(result);
+  PresburgerRelation result = access;
+  result.convertVarKind(VarKind::Domain, numTileVariables, numInputs,
+                        VarKind::Range, 0);
+  result.convertVarKind(VarKind::Range, numInputs, numOutputs, VarKind::Domain,
+                        numTileVariables);
+  return result;
 }
 
 /// Canonicalize the row lattice of equalities. Column HNF on the transpose is
@@ -168,6 +143,50 @@ getCanonicalEqualityRows(const IntegerRelation &relation) {
   return rows;
 }
 
+/// HNF provides representation-independent lattice rows but can make a sparse
+/// access equation denser. Keep normalized source rows as additional discovery
+/// candidates; exact relation equality remains the acceptance criterion.
+static std::optional<SmallVector<SmallVector<int64_t, 16>, 8>>
+getEqualityCandidateRows(const IntegerRelation &relation) {
+  std::optional<SmallVector<SmallVector<int64_t, 16>, 8>> rows =
+      getCanonicalEqualityRows(relation);
+  if (!rows)
+    return std::nullopt;
+  for (unsigned row = 0; row < relation.getNumEqualities(); ++row) {
+    SmallVector<int64_t, 16> source = relation.getEquality64(row);
+    if (!llvm::is_contained(*rows, source))
+      rows->push_back(std::move(source));
+  }
+  return rows;
+}
+
+/// Canonicalize individual constraints without changing their integer point
+/// set. In particular, gcd tightening turns 2*x - 2 >= 0 into x - 1 >= 0,
+/// making explicit physical bounds independent of harmless row scaling.
+static IntegerRelation
+canonicalizeConstraintRows(const IntegerRelation &relation) {
+  IntegerRelation canonical(relation.getSpace());
+  for (unsigned row = 0; row < relation.getNumInequalities(); ++row) {
+    SmallVector<DynamicAPInt, 16> values(relation.getInequality(row));
+    DynamicAPInt divisor = gcdRange(ArrayRef(values).drop_back());
+    if (divisor > 1) {
+      for (DynamicAPInt &value : MutableArrayRef(values).drop_back())
+        value /= divisor;
+      values.back() = floorDiv(values.back(), divisor);
+    }
+    canonical.addInequality(values);
+  }
+  for (unsigned row = 0; row < relation.getNumEqualities(); ++row) {
+    SmallVector<DynamicAPInt, 16> values(relation.getEquality(row));
+    DynamicAPInt divisor = gcdRange(values);
+    if (divisor > 1)
+      for (DynamicAPInt &value : values)
+        value /= divisor;
+    canonical.addEquality(values);
+  }
+  return canonical;
+}
+
 struct SemanticDenseDomain {
   SmallVector<DenseAxisBounds, 4> bounds;
   PresburgerSet context;
@@ -176,37 +195,6 @@ struct SemanticDenseDomain {
                       const PresburgerSet &context)
       : bounds(std::move(bounds)), context(context) {}
 };
-
-static bool rowHasOnlyContextVariables(ArrayRef<int64_t> row,
-                                       unsigned numTileVariables,
-                                       unsigned numOutputVariables,
-                                       unsigned numInputVariables) {
-  unsigned outputBegin = numTileVariables;
-  unsigned inputBegin = outputBegin + numOutputVariables;
-  return !hasAnyNonZero(row, outputBegin, inputBegin + numInputVariables);
-}
-
-static bool hasLogicalOutputCoupling(const IntegerRelation &relation,
-                                     unsigned numTiles, unsigned numOutputs,
-                                     unsigned numInputs) {
-  unsigned inputBegin = numTiles + numOutputs;
-  for (unsigned r = 0; r < relation.getNumInequalities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getInequality64(r);
-    unsigned outputUses =
-        llvm::count_if(ArrayRef<int64_t>(row).slice(numTiles, numOutputs),
-                       [](int64_t coefficient) { return coefficient != 0; });
-    if (outputUses > 1)
-      return true;
-  }
-  for (unsigned r = 0; r < relation.getNumEqualities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getEquality64(r);
-    bool usesOutput = hasAnyNonZero(row, numTiles, inputBegin);
-    bool usesInput = hasAnyNonZero(row, inputBegin, inputBegin + numInputs);
-    if (usesOutput && !usesInput)
-      return true;
-  }
-  return false;
-}
 
 /// Extract a single explicit affine lower and upper bound.  `target` is an
 /// absolute variable position.  All non-context dimensions other than target
@@ -315,7 +303,7 @@ extractSingleAffineOptimum(const SymbolicLexOpt &optimum,
     else
       unionDomain->unionInPlace(piece.domain);
   }
-  domain = *unionDomain;
+  domain = unionDomain->coalesce();
   return commonExpression;
 }
 
@@ -399,13 +387,11 @@ static IntegerRelation liftContextToBox(const IntegerRelation &context,
 /// piece, reconstruct their Cartesian product, and prove it is the exact
 /// logical domain. This replaces dependence on syntactically explicit bounds.
 static std::optional<SemanticDenseDomain>
-deriveSemanticDenseDomain(const PresburgerRelation &normalized,
-                          unsigned numTiles) {
-  PresburgerSet domain = normalized.getDomainSet();
+deriveSemanticDenseDomain(const PresburgerSet &domain, unsigned numTiles) {
   if (domain.getNumDisjuncts() != 1)
     return std::nullopt;
-  unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
-  unsigned numSymbols = normalized.getNumSymbolVars();
+  unsigned numOutputs = domain.getNumRangeVars() - numTiles;
+  unsigned numSymbols = domain.getNumSymbolVars();
   SmallVector<DenseAxisBounds, 4> bounds;
   std::optional<PresburgerSet> commonContext;
 
@@ -806,25 +792,26 @@ tryDirectAffine(const PresburgerRelation &normalized, unsigned numTiles,
                 SynthesisState &state) {
   if (!state.beginCandidate())
     return std::nullopt;
-  const IntegerRelation &relation = normalized.getDisjunct(0);
+  IntegerRelation relation =
+      canonicalizeConstraintRows(normalized.getDisjunct(0));
   unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
   unsigned numInputs = normalized.getNumRangeVars();
   unsigned numSymbols = normalized.getNumSymbolVars();
   unsigned inputBegin = numTiles + numOutputs;
   unsigned symbolBegin = inputBegin + numInputs;
 
+  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
   std::optional<SemanticDenseDomain> denseDomain =
-      deriveSemanticDenseDomain(normalized, numTiles);
+      deriveSemanticDenseDomain(declaredDomain, numTiles);
   if (!denseDomain)
     return std::nullopt;
-  if (!normalized.getDomainSet().isEqual(
-          getDeclaredLogicalDomain(normalized))) {
+  if (!normalized.getDomainSet().isEqual(declaredDomain)) {
     state.sawImplicitPadding = true;
     return std::nullopt;
   }
   ArrayRef<DenseAxisBounds> outputBounds = denseDomain->bounds;
   std::optional<SmallVector<SmallVector<int64_t, 16>, 8>> canonicalRows =
-      getCanonicalEqualityRows(relation);
+      getEqualityCandidateRows(relation);
   if (!canonicalRows)
     return std::nullopt;
 
@@ -1053,28 +1040,31 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
                  SynthesisState &state, bool &sawDynamicShape) {
   if (!state.beginCandidate())
     return std::nullopt;
-  const IntegerRelation &relation = normalized.getDisjunct(0);
+  IntegerRelation relation =
+      canonicalizeConstraintRows(normalized.getDisjunct(0));
   unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
   unsigned numInputs = normalized.getNumRangeVars();
   unsigned inputBegin = numTiles + numOutputs;
 
-  SmallVector<ExtractedBounds, 4> outputBounds;
-  SmallVector<ExtractedBounds, 4> inputBounds;
-  SmallVector<int64_t, 4> outputExtents, inputExtents;
-  SmallVector<int64_t, 4> outputLowers, inputLowers;
+  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
+  std::optional<SemanticDenseDomain> denseDomain =
+      deriveSemanticDenseDomain(declaredDomain, numTiles);
+  if (!denseDomain)
+    return std::nullopt;
+  if (!normalized.getDomainSet().isEqual(declaredDomain)) {
+    state.sawImplicitPadding = true;
+    return std::nullopt;
+  }
+  ArrayRef<DenseAxisBounds> outputBounds = denseDomain->bounds;
+  SmallVector<int64_t, 4> outputExtents, inputExtents, inputLowers;
   for (unsigned i = 0; i < numOutputs; ++i) {
-    auto bound =
-        extractBounds(relation, numTiles + i, numTiles, numOutputs, numInputs);
-    if (!bound)
-      return std::nullopt;
     int64_t extent, lower;
-    if (!staticExtent(bound->bounds, extent, lower)) {
+    if (!staticExtent(outputBounds[i], extent, lower)) {
       sawDynamicShape = true;
       return std::nullopt;
     }
-    outputBounds.push_back(*bound);
+    (void)lower;
     outputExtents.push_back(extent);
-    outputLowers.push_back(lower);
   }
   for (unsigned i = 0; i < numInputs; ++i) {
     auto bound = extractBounds(relation, inputBegin + i, numTiles, numOutputs,
@@ -1086,7 +1076,6 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
       sawDynamicShape = true;
       return std::nullopt;
     }
-    inputBounds.push_back(*bound);
     inputExtents.push_back(extent);
     inputLowers.push_back(lower);
   }
@@ -1110,61 +1099,62 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
     if (!checkedMul(outputStrides[i], outputExtents[i], outputStrides[i - 1]))
       return std::nullopt;
 
-  PresburgerSpace space = normalized.getSpace();
-  IntegerRelation candidate(space);
-  IntegerRelation unclippedCandidate(space);
-  for (unsigned r = 0; r < relation.getNumInequalities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getInequality64(r);
-    if (rowHasOnlyContextVariables(row, numTiles, numOutputs, numInputs)) {
-      candidate.addInequality(row);
-      unclippedCandidate.addInequality(row);
-    }
+  // Build a genuinely tile-independent reshape relation. NormalizeOutput
+  // carries the exact tiled logical domain, the zero-offset temporal stage
+  // drops tile coordinates, and BasisTransition maps zero-based result
+  // coordinates to physical source coordinates.
+  PresburgerSpace basisSpace = PresburgerSpace::getRelationSpace(
+      numOutputs, numInputs, normalized.getNumSymbolVars());
+  IntegerRelation basisRelation(basisSpace);
+  unsigned basisInputBegin = numOutputs;
+  for (unsigned output = 0; output < numOutputs; ++output) {
+    SmallVector<int64_t, 16> lower(basisSpace.getNumVars() + 1, 0);
+    lower[output] = 1;
+    basisRelation.addInequality(lower);
+    SmallVector<int64_t, 16> upper(basisSpace.getNumVars() + 1, 0);
+    upper[output] = -1;
+    upper.back() = outputExtents[output] - 1;
+    basisRelation.addInequality(upper);
   }
-  for (const ExtractedBounds &bound : outputBounds) {
-    candidate.addInequality(relation.getInequality64(bound.lowerRow));
-    candidate.addInequality(relation.getInequality64(bound.upperRow));
-    unclippedCandidate.addInequality(relation.getInequality64(bound.lowerRow));
-    unclippedCandidate.addInequality(relation.getInequality64(bound.upperRow));
+  for (unsigned input = 0; input < numInputs; ++input) {
+    SmallVector<int64_t, 16> lower(basisSpace.getNumVars() + 1, 0);
+    lower[basisInputBegin + input] = 1;
+    lower.back() = -inputLowers[input];
+    basisRelation.addInequality(lower);
+    SmallVector<int64_t, 16> upper(basisSpace.getNumVars() + 1, 0);
+    upper[basisInputBegin + input] = -1;
+    if (!checkedAdd(inputLowers[input], inputExtents[input], upper.back()) ||
+        !checkedAdd(upper.back(), -1, upper.back()))
+      return std::nullopt;
+    basisRelation.addInequality(upper);
   }
-  for (const ExtractedBounds &bound : inputBounds) {
-    candidate.addInequality(relation.getInequality64(bound.lowerRow));
-    candidate.addInequality(relation.getInequality64(bound.upperRow));
-  }
-  for (unsigned r = 0; r < relation.getNumEqualities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getEquality64(r);
-    if (rowHasOnlyContextVariables(row, numTiles, numOutputs, numInputs)) {
-      candidate.addEquality(row);
-      unclippedCandidate.addEquality(row);
-    }
-  }
-  SmallVector<int64_t, 16> address(space.getNumVars() + 1, 0);
-  for (unsigned i = 0; i < numInputs; ++i) {
-    address[inputBegin + i] = inputStrides[i];
+  SmallVector<int64_t, 16> basisAddress(basisSpace.getNumVars() + 1, 0);
+  for (unsigned output = 0; output < numOutputs; ++output)
+    basisAddress[output] = -outputStrides[output];
+  for (unsigned input = 0; input < numInputs; ++input) {
+    basisAddress[basisInputBegin + input] = inputStrides[input];
     int64_t term;
-    if (!checkedMul(inputLowers[i], inputStrides[i], term) ||
-        !checkedSub(address.back(), term, address.back()))
+    if (!checkedMul(inputLowers[input], inputStrides[input], term) ||
+        !checkedSub(basisAddress.back(), term, basisAddress.back()))
       return std::nullopt;
   }
-  for (unsigned i = 0; i < numOutputs; ++i) {
-    address[numTiles + i] = -outputStrides[i];
-    int64_t term;
-    if (!checkedMul(outputLowers[i], outputStrides[i], term) ||
-        !checkedAdd(address.back(), term, address.back()))
-      return std::nullopt;
-  }
-  candidate.addEquality(address);
-  unclippedCandidate.addEquality(address);
-  PresburgerRelation reconstructed(candidate);
-  PresburgerRelation unclipped(unclippedCandidate);
-  if (!normalized.getDomainSet().isEqual(unclipped.getDomainSet())) {
-    state.sawImplicitPadding |=
-        !hasLogicalOutputCoupling(relation, numTiles, numOutputs, numInputs);
-    return std::nullopt;
-  }
-  std::optional<bool> equal = state.proveEqual(normalized, reconstructed);
+  basisRelation.addEquality(basisAddress);
+  PresburgerRelation basis(basisRelation);
+
+  SmallVector<ScheduleAffineExpr, 4> zeroOffsets(numOutputs);
+  for (ScheduleAffineExpr &offset : zeroOffsets)
+    offset.coefficients.resize(numTiles + normalized.getNumSymbolVars(), 0);
+  PresburgerRelation normalizeStage =
+      buildNormalizeOutputStage(normalized, outputBounds, numTiles);
+  PresburgerRelation temporalStage = buildTemporalSliceStage(
+      zeroOffsets, numTiles, normalized.getNumSymbolVars());
+  PresburgerRelation factorized = normalizeStage;
+  factorized.compose(temporalStage);
+  factorized.compose(basis);
+  std::optional<bool> equal = state.proveEqual(normalized, factorized);
   if (!equal || !*equal)
     return std::nullopt;
-  TransformationSchedule schedule(numTiles, normalized, reconstructed);
+  TransformationSchedule schedule(numTiles, normalized, factorized);
   for (int64_t extent : outputExtents) {
     ScheduleAffineExpr expr;
     expr.coefficients.resize(numTiles + normalized.getNumSymbolVars(), 0);
@@ -1177,9 +1167,13 @@ tryStaticReshape(const PresburgerRelation &normalized, unsigned numTiles,
     expr.constant = extent;
     schedule.localInputCarrier.shape.axes.push_back(zeroBasedBounds(expr));
   }
-  schedule.basisTransition.emplace(inputExtents, outputExtents, reconstructed);
+  schedule.basisTransition.emplace(inputExtents, outputExtents, basis);
+  schedule.proofStages.emplace_back(SchedulePrimitiveKind::NormalizeOutput,
+                                    normalizeStage);
+  schedule.proofStages.emplace_back(SchedulePrimitiveKind::TemporalSlice,
+                                    temporalStage);
   schedule.proofStages.emplace_back(SchedulePrimitiveKind::BasisTransition,
-                                    reconstructed);
+                                    basis);
   return schedule;
 }
 
@@ -1192,7 +1186,8 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
                     SynthesisState &state, bool &sawDynamicShape) {
   if (!state.beginCandidate())
     return std::nullopt;
-  const IntegerRelation &relation = normalized.getDisjunct(0);
+  IntegerRelation relation =
+      canonicalizeConstraintRows(normalized.getDisjunct(0));
   unsigned numOutputs = normalized.getNumDomainVars() - numTiles;
   unsigned numInputs = normalized.getNumRangeVars();
   unsigned numSymbols = normalized.getNumSymbolVars();
@@ -1201,16 +1196,17 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   unsigned inputBegin = numTiles + numOutputs;
   unsigned symbolBegin = inputBegin + numInputs;
 
-  SmallVector<ExtractedBounds, 4> outputBounds;
-  for (unsigned output = 0; output < numOutputs; ++output) {
-    auto bound = extractBounds(relation, numTiles + output, numTiles,
-                               numOutputs, numInputs);
-    if (!bound)
-      return std::nullopt;
-    outputBounds.push_back(*bound);
+  PresburgerSet declaredDomain = getDeclaredLogicalDomain(normalized);
+  std::optional<SemanticDenseDomain> denseDomain =
+      deriveSemanticDenseDomain(declaredDomain, numTiles);
+  if (!denseDomain)
+    return std::nullopt;
+  if (!normalized.getDomainSet().isEqual(declaredDomain)) {
+    state.sawImplicitPadding = true;
+    return std::nullopt;
   }
+  ArrayRef<DenseAxisBounds> outputBounds = denseDomain->bounds;
 
-  SmallVector<ExtractedBounds, 4> inputBounds;
   SmallVector<int64_t, 4> inputExtents, inputLowers;
   for (unsigned input = 0; input < numInputs; ++input) {
     auto bound = extractBounds(relation, inputBegin + input, numTiles,
@@ -1222,7 +1218,6 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
       sawDynamicShape = true;
       return std::nullopt;
     }
-    inputBounds.push_back(*bound);
     inputExtents.push_back(extent);
     inputLowers.push_back(lower);
   }
@@ -1241,8 +1236,14 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   origin.coefficients.resize(numTiles + numSymbols, 0);
   SmallVector<int64_t, 4> outputCoefficients(numOutputs, 0);
   bool foundAddress = false;
-  for (unsigned r = 0; r < relation.getNumEqualities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getEquality64(r);
+  std::optional<SmallVector<SmallVector<int64_t, 16>, 8>> canonicalRows =
+      getEqualityCandidateRows(relation);
+  if (!canonicalRows)
+    return std::nullopt;
+  for (ArrayRef<int64_t> row : *canonicalRows) {
+    if (hasAnyNonZero(row, symbolBegin + numSymbols,
+                      symbolBegin + numSymbols + relation.getNumLocalVars()))
+      continue;
     int64_t sign = row[inputBegin] == inputStrides[0]    ? 1
                    : row[inputBegin] == -inputStrides[0] ? -1
                                                          : 0;
@@ -1279,69 +1280,11 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   if (!foundAddress || numOutputs > state.options.maxWindowRank)
     return std::nullopt;
 
-  PresburgerSpace space = normalized.getSpace();
-  IntegerRelation candidate(space);
-  IntegerRelation unclippedCandidate(space);
-  for (unsigned r = 0; r < relation.getNumInequalities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getInequality64(r);
-    if (rowHasOnlyContextVariables(row, numTiles, numOutputs, numInputs)) {
-      candidate.addInequality(row);
-      unclippedCandidate.addInequality(row);
-    }
-  }
-  for (const ExtractedBounds &bound : outputBounds) {
-    candidate.addInequality(relation.getInequality64(bound.lowerRow));
-    candidate.addInequality(relation.getInequality64(bound.upperRow));
-    unclippedCandidate.addInequality(relation.getInequality64(bound.lowerRow));
-    unclippedCandidate.addInequality(relation.getInequality64(bound.upperRow));
-  }
-  for (const ExtractedBounds &bound : inputBounds) {
-    candidate.addInequality(relation.getInequality64(bound.lowerRow));
-    candidate.addInequality(relation.getInequality64(bound.upperRow));
-  }
-  for (unsigned r = 0; r < relation.getNumEqualities(); ++r) {
-    SmallVector<int64_t, 16> row = relation.getEquality64(r);
-    if (rowHasOnlyContextVariables(row, numTiles, numOutputs, numInputs)) {
-      candidate.addEquality(row);
-      unclippedCandidate.addEquality(row);
-    }
-  }
-  SmallVector<int64_t, 16> address(space.getNumVars() + 1, 0);
-  for (unsigned input = 0; input < numInputs; ++input)
-    address[inputBegin + input] = inputStrides[input];
-  for (unsigned tile = 0; tile < numTiles; ++tile)
-    address[tile] = -origin.coefficients[tile];
-  for (unsigned output = 0; output < numOutputs; ++output)
-    address[numTiles + output] = -outputCoefficients[output];
-  for (unsigned symbol = 0; symbol < numSymbols; ++symbol)
-    address[symbolBegin + symbol] = -origin.coefficients[numTiles + symbol];
-  int64_t physicalLowerOffset = 0;
-  for (unsigned input = 0; input < numInputs; ++input) {
-    int64_t term;
-    if (!checkedMul(inputLowers[input], inputStrides[input], term) ||
-        !checkedAdd(physicalLowerOffset, term, physicalLowerOffset))
-      return std::nullopt;
-  }
-  int64_t negatedOrigin, negatedPhysicalLower;
-  if (!checkedNegate(origin.constant, negatedOrigin) ||
-      !checkedNegate(physicalLowerOffset, negatedPhysicalLower) ||
-      !checkedAdd(negatedOrigin, negatedPhysicalLower, address.back()))
-    return std::nullopt;
-  candidate.addEquality(address);
-  unclippedCandidate.addEquality(address);
-  PresburgerRelation reconstructed(candidate);
-  PresburgerRelation unclipped(unclippedCandidate);
-  if (!normalized.getDomainSet().isEqual(unclipped.getDomainSet())) {
-    state.sawImplicitPadding |=
-        !hasLogicalOutputCoupling(relation, numTiles, numOutputs, numInputs);
-    return std::nullopt;
-  }
-
-  TransformationSchedule schedule(numTiles, normalized, reconstructed);
+  TransformationSchedule schedule(numTiles, normalized, normalized);
   SmallVector<DenseAxisBounds, 4> localBounds;
-  for (const ExtractedBounds &bound : outputBounds) {
+  for (const DenseAxisBounds &bound : outputBounds) {
     std::optional<ScheduleAffineExpr> extent =
-        subtract(bound.bounds.upperExclusive, bound.bounds.lowerInclusive);
+        subtract(bound.upperExclusive, bound.lowerInclusive);
     if (!extent)
       return std::nullopt;
     localBounds.push_back(zeroBasedBounds(*extent));
@@ -1388,7 +1331,7 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   SmallVector<SmallVector<int64_t, 4>, 4> windowMatrix{outputCoefficients};
   SmallVector<ScheduleAffineExpr, 4> temporalOrigins(numOutputs);
   for (unsigned output = 0; output < numOutputs; ++output) {
-    temporalOrigins[output] = outputBounds[output].bounds.lowerInclusive;
+    temporalOrigins[output] = outputBounds[output].lowerInclusive;
     temporalOrigins[output].constant = 0;
   }
   for (unsigned context = 0; context < numTiles + numSymbols; ++context) {
@@ -1410,7 +1353,7 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   for (unsigned output = 0; output < numOutputs; ++output) {
     int64_t contribution;
     if (!checkedMul(outputCoefficients[output],
-                    outputBounds[output].bounds.lowerInclusive.constant,
+                    outputBounds[output].lowerInclusive.constant,
                     contribution) ||
         !checkedAdd(cropOffset, contribution, cropOffset))
       return std::nullopt;
@@ -1418,11 +1361,8 @@ tryLinearizedAffine(const PresburgerRelation &normalized, unsigned numTiles,
   if (cropOffset == std::numeric_limits<int64_t>::min())
     return std::nullopt;
 
-  SmallVector<DenseAxisBounds, 4> denseOutputBounds;
-  for (const ExtractedBounds &bound : outputBounds)
-    denseOutputBounds.push_back(bound.bounds);
   PresburgerRelation normalizeStage =
-      buildNormalizeOutputStage(normalized, denseOutputBounds, numTiles);
+      buildNormalizeOutputStage(normalized, outputBounds, numTiles);
   PresburgerRelation factorized = normalizeStage;
   schedule.proofStages.emplace_back(SchedulePrimitiveKind::NormalizeOutput,
                                     normalizeStage);

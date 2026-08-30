@@ -72,15 +72,17 @@ The implementation uses these Presburger primitives as semantic machinery:
    normal form by computing column HNF on the transposed matrix. Access
    extraction is therefore independent of equality order, sign, scaling, and
    unimodular row combinations.
-3. Smith normal form solves the integer system used to move tile/symbol
+3. Inequalities are integer-GCD tightened before explicit physical-bound
+   recognition, so harmless constraint scaling does not change a candidate.
+4. Smith normal form solves the integer system used to move tile/symbol
    origins through a window matrix. Divisibility and zero-row checks are the
    exact integer-lattice feasibility test.
-4. Symbolic integer lexicographic optimization derives semantic per-axis
+5. Symbolic integer lexicographic optimization derives semantic per-axis
    minima and maxima. Identical affine optima split into several implementation
    pieces are coalesced semantically.
-5. `PresburgerRelation::compose` constructs the relation represented by the
+6. `PresburgerRelation::compose` constructs the relation represented by the
    returned primitive stages.
-6. `PresburgerRelation::isEqual` is the final soundness boundary.
+7. `PresburgerRelation::isEqual` is the final soundness boundary.
 
 All descriptor coefficients are checked before narrowing to `int64_t`, and
 schedule arithmetic uses checked addition and multiplication.

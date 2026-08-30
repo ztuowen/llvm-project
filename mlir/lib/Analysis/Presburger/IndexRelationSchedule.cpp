@@ -2897,13 +2897,26 @@ ScheduleSynthesisResult presburger::synthesizeIndexRelationSchedule(
 bool presburger::verifyIndexRelationSchedule(
     const TransformationSchedule &schedule) {
   if (schedule.proofStages.empty() ||
+      schedule.numTileVariables >
+          schedule.normalizedAccess.getNumDomainVars() ||
+      schedule.normalizedAccess.getNumDomainVars() !=
+          schedule.numTileVariables + schedule.localOutputShape.axes.size() ||
+      !schedule.normalizedAccess.getSpace().isCompatible(
+          schedule.reconstructedAccess.getSpace()) ||
       schedule.localInputCarrier.axesMayContainUnobservedElements.size() !=
           schedule.localInputCarrier.shape.axes.size())
     return false;
   PresburgerRelation composed = schedule.proofStages.front().relation;
   for (const SchedulePrimitive &stage :
-       ArrayRef<SchedulePrimitive>(schedule.proofStages).drop_front())
+       ArrayRef<SchedulePrimitive>(schedule.proofStages).drop_front()) {
+    if (!composed.getSpace().getRangeSpace().isCompatible(
+            stage.relation.getSpace().getDomainSpace()))
+      return false;
     composed.compose(stage.relation);
+  }
+  if (!composed.getSpace().isCompatible(
+          schedule.reconstructedAccess.getSpace()))
+    return false;
   return composed.isEqual(schedule.reconstructedAccess) &&
          composed.isEqual(schedule.normalizedAccess);
 }

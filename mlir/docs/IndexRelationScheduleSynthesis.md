@@ -375,7 +375,9 @@ A successful schedule satisfies:
    recognizer grammar and available budgets.
 
 `verifyIndexRelationSchedule` recomposes `proofStages` and checks both required
-equalities. It does not trust cached `reconstructedAccess` alone.
+equalities. It does not trust cached `reconstructedAccess` alone. Malformed
+rank metadata or incompatible consecutive relation spaces are rejected before
+calling Presburger composition or equality operations.
 
 ## Intentional rejection cases
 

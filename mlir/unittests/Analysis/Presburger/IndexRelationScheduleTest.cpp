@@ -787,3 +787,21 @@ TEST(IndexRelationScheduleTest, NormalizesDivisionLocals) {
   EXPECT_TRUE(result.schedule->normalizedAccess.hasOnlyDivLocals());
   EXPECT_TRUE(verifyIndexRelationSchedule(*result.schedule));
 }
+
+TEST(IndexRelationScheduleTest, VerifierRejectsMalformedSchedule) {
+  PresburgerRelation access =
+      relation("(i, o) : (i >= 0, 3 - i >= 0, o >= 0, 3 - o >= 0, "
+               "i - o == 0)",
+               1);
+  ScheduleSynthesisResult result = synthesizeIndexRelationSchedule(access, 0);
+  ASSERT_TRUE(result) << result.diagnostic;
+
+  TransformationSchedule wrongRank = *result.schedule;
+  wrongRank.numTileVariables = 1;
+  EXPECT_FALSE(verifyIndexRelationSchedule(wrongRank));
+
+  TransformationSchedule incompatibleStage = *result.schedule;
+  IntegerRelation scalar(PresburgerSpace::getRelationSpace(0, 0));
+  incompatibleStage.proofStages.back().relation = PresburgerRelation(scalar);
+  EXPECT_FALSE(verifyIndexRelationSchedule(incompatibleStage));
+}
